@@ -1,0 +1,52 @@
+[package]
+name = "dcrtime-cli"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust dcrtime and dcrtime_checker command-line clients"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dcrtime"
+path = "src/bin/dcrtime.rs"
+
+[[bin]]
+name = "dcrtime_checker"
+path = "src/bin/dcrtime_checker.rs"
+
+[dependencies]
+dcrtime-api.workspace = true
+dcrtime-merkle.workspace = true
+dcrtime-net.workspace = true
+dcrtimed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+dcrtimed-store.workspace = true
+dcrtimed-wallet.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-grpc.workspace = true
+purse-loader.workspace = true
+purse-store.workspace = true
+purse-wallet.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

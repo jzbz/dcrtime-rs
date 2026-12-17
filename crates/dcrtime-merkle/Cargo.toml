@@ -1,0 +1,20 @@
+[package]
+name = "dcrtime-merkle"
+description = "SHA-256 sorted binary Merkle tree and partial authentication branch verifier for dcrtime"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

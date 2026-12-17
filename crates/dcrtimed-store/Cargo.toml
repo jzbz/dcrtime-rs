@@ -1,0 +1,25 @@
+[package]
+name = "dcrtimed-store"
+description = "Pure-Rust redb storage backend, hourly anchor flusher, dump/restore, fsck, and unflush for dcrtimed"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-chainhash.workspace = true
+dcrtime-api.workspace = true
+dcrtime-merkle.workspace = true
+dcrtime-net.workspace = true
+dcrtimed-wallet.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

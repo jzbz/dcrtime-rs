@@ -1,0 +1,21 @@
+[package]
+name = "dcrtime-api"
+description = "Wire-compatible REST API v1 and v2 types, validation, UTC bucket formatting, and OP_RETURN helpers for dcrtime"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-certgen.workspace = true
+dcroxide-txscript.workspace = true
+dcrtime-merkle.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

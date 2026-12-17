@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+*.orig
+.DS_Store
+*.log
+*.redb
+https.cert
+https.key
+client.pem
+client-key.pem

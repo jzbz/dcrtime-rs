@@ -1,0 +1,53 @@
+# Pure-Rust dependency policy matching dcroxide and dcr-purse: no C/assembly
+# crypto or build drivers, no duplicate versions, and only crates.io plus the
+# pinned dcroxide and dcr-purse repositories as sources.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = [
+    "ISC",
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "deny"
+
+deny = [
+    { crate = "ring", reason = "C and assembly" },
+    { crate = "aws-lc-rs", reason = "binds aws-lc-sys, C and assembly" },
+    { crate = "aws-lc-sys", reason = "C and assembly" },
+    { crate = "secp256k1-sys", reason = "libsecp256k1's C; secp256k1 runs on k256" },
+    { crate = "cc", wrappers = ["blake3"], reason = "runs a C or C++ compiler from a build script" },
+    { crate = "cmake", reason = "drives a C or C++ build through CMake" },
+    { crate = "pkg-config", reason = "finds a system C library for a build script to link" },
+    { crate = "vcpkg", reason = "finds or builds a C or C++ library to link" },
+    { crate = "bindgen", reason = "reads C headers through libclang, for C a crate compiles or links" },
+]
+
+[[bans.features]]
+crate = "blake3"
+allow = ["pure"]
+exact = true
+reason = "only `pure` keeps blake3's C and assembly out of a build"
+
+[[bans.skip]]
+crate = "syn:2"
+reason = "the ecosystem is mid-migration to syn 3: serde_derive is on 3, while curve25519-dalek-derive still pins 2"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    "https://github.com/jzbz/dcroxide",
+    "https://github.com/jzbz/dcr-purse",
+]

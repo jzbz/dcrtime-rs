@@ -1,0 +1,696 @@
+// Copyright (c) 2026 The dcrtime-rs developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Pure-Rust synchronous and asynchronous HTTP/1.1 + TLS clients over `rustls`
+//! and `dcroxide-tlscrypto`.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use dcrtime_api::ErrorReply;
+use flate2::read::GzDecoder;
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::TokioIo;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use tokio::net::TcpStream as AsyncTcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::tls::{build_public_or_skip_client_tls_config, server_name_for_host};
+
+/// Default connect and I/O timeout for HTTP requests.
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum HTTP response payload accepted (8 MiB).
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+
+/// An HTTP response returned by [`SyncHttpClient`] or [`AsyncHttpClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// Numeric HTTP status code (e.g. `200`, `400`, `401`, `500`).
+    pub status: u16,
+    /// HTTP status reason phrase (e.g. `"200 OK"`, `"401 Unauthorized"`).
+    pub status_text: String,
+    /// Value of the `Content-Type` response header, if present.
+    pub content_type: String,
+    /// Decoded response body bytes (gzip-decompressed if `Content-Encoding: gzip`).
+    pub body: Vec<u8>,
+}
+
+/// Extracts the `"error"` string from a JSON error response body, matching
+/// upstream `getError`.
+#[must_use]
+pub fn extract_json_error(body: &[u8]) -> Option<String> {
+    if let Ok(reply) = serde_json::from_slice::<ErrorReply>(body)
+        && !reply.error.is_empty()
+    {
+        return Some(reply.error);
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(err) = val.get("error")
+    {
+        return Some(match err {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    }
+    None
+}
+
+/// Parsed components of an `http://` or `https://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrl {
+    /// `true` for `https://`, `false` for `http://`.
+    pub is_https: bool,
+    /// Hostname or IP literal (without IPv6 brackets).
+    pub host: String,
+    /// TCP port.
+    pub port: u16,
+    /// Request path and optional query string starting with `/`.
+    pub path_and_query: String,
+}
+
+impl ParsedUrl {
+    /// Returns the socket address (`host:port` or `[ipv6]:port`).
+    #[must_use]
+    pub fn socket_addr(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Returns the HTTP `Host` header value.
+    #[must_use]
+    pub fn host_header(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let is_default_port =
+            (self.is_https && self.port == 443) || (!self.is_https && self.port == 80);
+        if is_default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+/// Parses an `http://` or `https://` URL while rejecting control characters and
+/// whitespace.
+///
+/// # Errors
+///
+/// Returns an error if the scheme, authority, or port is invalid.
+pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("URL contains invalid control or whitespace characters".to_string());
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("unsupported URL scheme: {trimmed}"));
+    };
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err(format!("unclosed IPv6 bracket in URL: {trimmed}"));
+        };
+        if ipv6_host.is_empty() {
+            return Err(format!("missing host in URL: {trimmed}"));
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {trimmed}"))?
+        } else {
+            return Err(format!("invalid authority in URL: {trimmed}"));
+        };
+        (ipv6_host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let parsed = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in URL: {trimmed}"))?;
+                (h.to_string(), parsed)
+            }
+            None => (authority.to_string(), default_port),
+        }
+    };
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(format!("missing or invalid host in URL: {trimmed}"));
+    }
+    Ok(ParsedUrl {
+        is_https,
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+/// Pure-Rust synchronous HTTP/1.1 + TLS client (used by `dcrtime`,
+/// `dcrtime_checker`, and `dcrtimed fsck`).
+#[derive(Clone)]
+pub struct SyncHttpClient {
+    tls_default: Arc<ClientConfig>,
+    tls12_fallback: Arc<ClientConfig>,
+    timeout: Duration,
+}
+
+impl SyncHttpClient {
+    /// Creates a new synchronous client using `webpki-roots`, an optional
+    /// pinned CA certificate PEM, or `skip_verify`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `custom_ca_pem` cannot be parsed.
+    pub fn new(custom_ca_pem: Option<&[u8]>, skip_verify: bool) -> Result<Self, String> {
+        let tls_default =
+            build_public_or_skip_client_tls_config(custom_ca_pem, skip_verify, false)?;
+        let tls12_fallback =
+            build_public_or_skip_client_tls_config(custom_ca_pem, skip_verify, true)?;
+        Ok(Self {
+            tls_default,
+            tls12_fallback,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+        })
+    }
+
+    /// Performs an HTTP `GET` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on URL, DNS, TCP, TLS, or HTTP framing failure.
+    pub fn get(&self, url: &str) -> Result<HttpResponse, String> {
+        self.request("GET", url, None, None, &[])
+    }
+
+    /// Performs an HTTP `POST` request with a JSON body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on URL, DNS, TCP, TLS, or HTTP framing failure.
+    pub fn post_json(&self, url: &str, body: &[u8]) -> Result<HttpResponse, String> {
+        self.request("POST", url, Some("application/json"), Some(body), &[])
+    }
+
+    /// Performs an HTTP `POST` request with an
+    /// `application/x-www-form-urlencoded` body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on URL, DNS, TCP, TLS, or HTTP framing failure.
+    pub fn post_form(&self, url: &str, encoded_body: &[u8]) -> Result<HttpResponse, String> {
+        self.request(
+            "POST",
+            url,
+            Some("application/x-www-form-urlencoded"),
+            Some(encoded_body),
+            &[],
+        )
+    }
+
+    /// Performs an arbitrary HTTP/1.1 request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on URL, DNS, TCP, TLS, or HTTP framing failure.
+    pub fn request(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, String> {
+        let parsed = parse_url(url)?;
+        let req_bytes = build_http1_request(method, &parsed, content_type, body, extra_headers);
+
+        if parsed.is_https {
+            let mut tls = self.connect_tls(&parsed)?;
+            tls.write_all(&req_bytes)
+                .map_err(|err| format!("write request failed: {err}"))?;
+            if let Some(b) = body {
+                tls.write_all(b)
+                    .map_err(|err| format!("write request body failed: {err}"))?;
+            }
+            tls.flush()
+                .map_err(|err| format!("flush request failed: {err}"))?;
+            read_http_response(tls)
+        } else {
+            let mut tcp = dial_tcp(&parsed, self.timeout)?;
+            tcp.write_all(&req_bytes)
+                .map_err(|err| format!("write request failed: {err}"))?;
+            if let Some(b) = body {
+                tcp.write_all(b)
+                    .map_err(|err| format!("write request body failed: {err}"))?;
+            }
+            tcp.flush()
+                .map_err(|err| format!("flush request failed: {err}"))?;
+            read_http_response(tcp)
+        }
+    }
+
+    fn connect_tls(
+        &self,
+        parsed: &ParsedUrl,
+    ) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+        let first_stream = dial_tcp(parsed, self.timeout)?;
+        match complete_sync_tls(Arc::clone(&self.tls_default), &parsed.host, first_stream) {
+            Ok(s) => Ok(s),
+            Err((first_err, true)) => Err(first_err),
+            Err((first_err, false)) => {
+                // Retry once with TLS 1.2-only for legacy TLS 1.2-only Decred
+                // servers (such as time.decred.org:49152) that abort when
+                // ClientHello advertises TLS 1.3.
+                let retry_stream = dial_tcp(parsed, self.timeout)?;
+                complete_sync_tls(Arc::clone(&self.tls12_fallback), &parsed.host, retry_stream)
+                    .map_err(|(retry_err, _)| {
+                        format!("{first_err} (TLS 1.2 fallback: {retry_err})")
+                    })
+            }
+        }
+    }
+}
+
+fn dial_tcp(parsed: &ParsedUrl, timeout: Duration) -> Result<TcpStream, String> {
+    let addr = parsed.socket_addr();
+    let addrs: Vec<_> = addr
+        .to_socket_addrs()
+        .map_err(|err| format!("DNS resolution for {} failed: {err}", parsed.host))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no IP addresses resolved for {}", parsed.host));
+    }
+    let mut last_err = None;
+    for sock in addrs {
+        match TcpStream::connect_timeout(&sock, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "no reachable address".to_string());
+    Err(format!("connect {addr} failed: {msg}"))
+}
+
+fn complete_sync_tls(
+    tls_cfg: Arc<ClientConfig>,
+    host: &str,
+    mut stream: TcpStream,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, (String, bool)> {
+    let server_name = server_name_for_host(host).map_err(|e| (e, false))?;
+    let mut conn = ClientConnection::new(tls_cfg, server_name)
+        .map_err(|err| (format!("TLS handshake init failed: {err}"), false))?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream).map_err(|err| {
+            let is_timeout = matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            );
+            (format!("TLS handshake failed: {err}"), is_timeout)
+        })?;
+    }
+    Ok(StreamOwned::new(conn, stream))
+}
+
+fn build_http1_request(
+    method: &str,
+    parsed: &ParsedUrl,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut req = format!(
+        "{method} {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         User-Agent: dcrtime-rs/0.1.0\r\n\
+         Accept-Encoding: gzip\r\n\
+         Connection: close\r\n",
+        parsed.path_and_query,
+        parsed.host_header()
+    );
+    if let Some(ct) = content_type
+        && !ct.is_empty()
+    {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    for &(k, v) in extra_headers {
+        if !k.is_empty() && !v.is_empty() {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    req.into_bytes()
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|err| format!("failed to read {context}: {err}"))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl.saturating_add(1);
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!("{context} exceeds {max_bytes}-byte safety limit"));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!("{context} exceeds {max_bytes}-byte safety limit"));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    String::from_utf8(buf).map_err(|_| format!("non-UTF8 {context}"))
+}
+
+fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, String> {
+    let mut buf_reader = BufReader::new(reader);
+    let status_line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP status")?;
+    let trimmed_status = status_line.trim();
+    if trimmed_status.is_empty() {
+        return Err("connection closed before HTTP status line".to_string());
+    }
+    let mut parts = trimmed_status.splitn(3, ' ');
+    let _proto = parts.next();
+    let status_str = parts
+        .next()
+        .ok_or_else(|| format!("malformed HTTP status line: {trimmed_status}"))?;
+    let status = status_str
+        .parse::<u16>()
+        .map_err(|_| format!("malformed HTTP status code: {trimmed_status}"))?;
+    let reason = parts.next().unwrap_or("");
+    let status_text = if reason.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} {reason}")
+    };
+
+    let mut chunked = false;
+    let mut is_gzip = false;
+    let mut content_len: Option<usize> = None;
+    let mut content_type = String::new();
+    let mut header_count = 0usize;
+
+    loop {
+        let line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP header")?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(format!(
+                "HTTP response exceeds {MAX_HTTP_HEADERS}-header safety limit"
+            ));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val_raw = v.trim();
+            let val_lower = val_raw.to_ascii_lowercase();
+            if key == "transfer-encoding" && val_lower.contains("chunked") {
+                chunked = true;
+            } else if key == "content-encoding" && val_lower.contains("gzip") {
+                is_gzip = true;
+            } else if key == "content-length"
+                && let Ok(n) = val_lower.parse::<usize>()
+            {
+                content_len = Some(n);
+            } else if key == "content-type" {
+                content_type = val_raw.to_string();
+            }
+        }
+    }
+
+    let raw_body = if chunked {
+        read_chunked_body(&mut buf_reader)?
+    } else if let Some(len) = content_len {
+        if len > MAX_BODY_BYTES {
+            return Err("HTTP response exceeds maximum allowed size".to_string());
+        }
+        let mut out = vec![0u8; len];
+        buf_reader
+            .read_exact(&mut out)
+            .map_err(|err| format!("failed to read HTTP body: {err}"))?;
+        out
+    } else {
+        let mut out = Vec::new();
+        buf_reader
+            .take(u64::try_from(MAX_BODY_BYTES.saturating_add(1)).unwrap_or(u64::MAX))
+            .read_to_end(&mut out)
+            .map_err(|err| format!("failed to read HTTP body: {err}"))?;
+        if out.len() > MAX_BODY_BYTES {
+            return Err("HTTP response exceeds maximum allowed size".to_string());
+        }
+        out
+    };
+
+    let body = if is_gzip && !raw_body.is_empty() {
+        let gz = GzDecoder::new(&raw_body[..]);
+        let mut out = Vec::new();
+        gz.take(u64::try_from(MAX_BODY_BYTES.saturating_add(1)).unwrap_or(u64::MAX))
+            .read_to_end(&mut out)
+            .map_err(|err| format!("failed to decompress gzip body: {err}"))?;
+        if out.len() > MAX_BODY_BYTES {
+            return Err("HTTP gzip response exceeds maximum allowed size".to_string());
+        }
+        out
+    } else {
+        raw_body
+    };
+
+    Ok(HttpResponse {
+        status,
+        status_text,
+        content_type,
+        body,
+    })
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES, "HTTP chunk size")?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid chunk length: {hex_part}"))?;
+        if chunk_len == 0 {
+            let mut trailer_count = 0usize;
+            loop {
+                let trailer = read_bounded_line(reader, MAX_HTTP_LINE_BYTES, "HTTP chunk trailer")?;
+                if trailer == "\r\n" || trailer == "\n" || trailer.is_empty() {
+                    break;
+                }
+                trailer_count = trailer_count.saturating_add(1);
+                if trailer_count > MAX_HTTP_HEADERS {
+                    return Err(format!(
+                        "HTTP chunk trailers exceed {MAX_HTTP_HEADERS}-header safety limit"
+                    ));
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err("chunked HTTP response exceeds maximum allowed size".to_string());
+        }
+        let start = out.len();
+        out.resize(start.saturating_add(chunk_len), 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|err| format!("chunk data read failed: {err}"))?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| format!("chunk CRLF read failed: {err}"))?;
+        if crlf != *b"\r\n" {
+            return Err("malformed HTTP chunk terminator".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Pure-Rust asynchronous HTTPS client built on `tokio-rustls` and `hyper`
+/// HTTP/1.1 (used by `dcrtimed` in proxy mode to forward to `storehost`).
+#[derive(Clone)]
+pub struct AsyncHttpClient {
+    tls_config: Arc<ClientConfig>,
+    timeout: Duration,
+}
+
+impl AsyncHttpClient {
+    /// Creates an asynchronous HTTPS client with an explicit `rustls`
+    /// [`ClientConfig`].
+    #[must_use]
+    pub fn with_tls_config(tls_config: Arc<ClientConfig>) -> Self {
+        Self {
+            tls_config,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+        }
+    }
+
+    /// Sends an HTTP/1.1 request over TLS to `url` and returns the full
+    /// [`HttpResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, URL error, TCP/TLS failure, or HTTP error.
+    pub async fn send(
+        &self,
+        method: http::Method,
+        url: &str,
+        content_type: Option<&str>,
+        forwarded_for: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, String> {
+        let parsed = parse_url(url)?;
+        let addr = parsed.socket_addr();
+        let server_name = server_name_for_host(&parsed.host)?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+
+        tokio::time::timeout(self.timeout, async move {
+            let tcp = AsyncTcpStream::connect(&addr)
+                .await
+                .map_err(|err| format!("connect {addr}: {err}"))?;
+            let _ = tcp.set_nodelay(true);
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|err| format!("TLS handshake with {addr}: {err}"))?;
+
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .map_err(|err| format!("HTTP/1 handshake with {addr}: {err}"))?;
+
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+
+            let mut req_builder = http::Request::builder()
+                .method(method)
+                .uri(&parsed.path_and_query)
+                .header(http::header::HOST, parsed.host_header());
+            if let Some(ct) = content_type
+                && !ct.is_empty()
+            {
+                req_builder = req_builder.header(http::header::CONTENT_TYPE, ct);
+            }
+            if let Some(xff) = forwarded_for
+                && !xff.is_empty()
+            {
+                req_builder = req_builder.header("X-Forwarded-For", xff);
+            }
+            let req = req_builder
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|err| format!("build HTTP request: {err}"))?;
+
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|err| format!("send HTTP request to {addr}: {err}"))?;
+
+            let status = resp.status().as_u16();
+            let status_text = format!(
+                "{status}{}",
+                resp.status()
+                    .canonical_reason()
+                    .map(|r| format!(" {r}"))
+                    .unwrap_or_default()
+            );
+            let content_type = resp
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|err| format!("read response body from {addr}: {err}"))?
+                .to_bytes();
+            if collected.len() > MAX_BODY_BYTES {
+                return Err("backend response exceeded safety limit".to_string());
+            }
+
+            Ok(HttpResponse {
+                status,
+                status_text,
+                content_type,
+                body: collected.to_vec(),
+            })
+        })
+        .await
+        .map_err(|_| format!("HTTP request to {url} timed out"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_urls_and_rejects_injection() {
+        let u = parse_url("https://time.decred.org:49152/v2/verify/batch").expect("parse");
+        assert!(u.is_https);
+        assert_eq!(u.host, "time.decred.org");
+        assert_eq!(u.port, 49152);
+        assert_eq!(u.path_and_query, "/v2/verify/batch");
+        assert_eq!(u.host_header(), "time.decred.org:49152");
+
+        let v6 = parse_url("http://[::1]:8080/api/tx/abc/out").expect("parse v6");
+        assert!(!v6.is_https);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.socket_addr(), "[::1]:8080");
+
+        assert!(parse_url("https://example.com/a\r\nX-Bad: 1").is_err());
+    }
+
+    #[test]
+    fn decodes_json_error_payloads() {
+        assert_eq!(
+            extract_json_error(br#"{"error":"not authorized"}"#),
+            Some("not authorized".to_string())
+        );
+        assert_eq!(extract_json_error(b"plain text"), None);
+    }
+}

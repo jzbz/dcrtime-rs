@@ -1,0 +1,40 @@
+[package]
+name = "dcrtimed"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Decred timestamping daemon (Store & Proxy HTTPS server and admin tools)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dcrtimed"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcrtime-api.workspace = true
+dcrtime-merkle.workspace = true
+dcrtime-net.workspace = true
+dcrtimed-store.workspace = true
+dcrtimed-wallet.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+purse-logging.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

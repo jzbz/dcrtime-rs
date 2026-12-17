@@ -1,0 +1,5 @@
+# The toolchain every build uses, and — because `rust-version` in Cargo.toml
+# names the same release — also the oldest one the workspace supports.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

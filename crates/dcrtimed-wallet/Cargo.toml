@@ -1,0 +1,48 @@
+[package]
+name = "dcrtimed-wallet"
+description = "External walletrpc mTLS gRPC client and embedded dcr-purse wallet backends for dcrtimed"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+dcrtime-api.workspace = true
+dcrtime-merkle.workspace = true
+dcrtime-net.workspace = true
+getrandom.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-errors.workspace = true
+purse-loader.workspace = true
+purse-p2p.workspace = true
+purse-rpcsync.workspace = true
+purse-seed.workspace = true
+purse-spv.workspace = true
+purse-store.workspace = true
+purse-txrules.workspace = true
+purse-wallet.workspace = true
+purse-walletrpc.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower-service.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+purse-grpc.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
