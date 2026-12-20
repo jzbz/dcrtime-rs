@@ -1501,7 +1501,6 @@ impl Backend for RedbBackend {
             .begin_write()
             .map_err(|err| StoreError::Internal(format!("begin put write: {err}")))?;
         let mut pending_inserts: Vec<Digest> = Vec::new();
-        let ts_is_unflushed: bool;
         let final_bucket_count: usize;
         {
             let mut buckets_tbl = wtx
@@ -1517,10 +1516,13 @@ impl Backend for RedbBackend {
                 .open_table(GLOBAL_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open global_digests: {err}")))?;
 
-            ts_is_unflushed = flush_tbl
+            if flush_tbl
                 .get(ts)
                 .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
-                .is_none();
+                .is_some()
+            {
+                return Err(StoreError::TryAgainLater);
+            }
 
             let mut bucket_count = match cached_count {
                 Some(c) => c,
@@ -1636,7 +1638,7 @@ impl Backend for RedbBackend {
             counts.insert(ts, final_bucket_count);
         }
 
-        if any_inserted && ts_is_unflushed {
+        if any_inserted {
             let mut idx = self
                 .unflushed_buckets
                 .write()
@@ -2679,5 +2681,42 @@ mod tests {
         clock_val.fetch_add(3600, Ordering::SeqCst);
         let (_, r_next) = reopened.put(&[h[3], h[4]]).expect("put next hour");
         assert!(r_next.iter().all(|p| p.error_code == ERROR_OK));
+    }
+
+    #[test]
+    fn put_rejects_write_into_already_flushed_bucket() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let h = make_hashes(20, 2);
+        let (b0, _) = store.put(&[h[0]]).expect("put initial");
+        // Advance 1 hour and flush b0.
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush b0"), 1);
+
+        // Simulate a backwards clock step back into already-flushed bucket b0.
+        clock_val.store(b0, Ordering::SeqCst);
+        let res = store.put(&[h[1]]);
+        assert!(
+            matches!(res, Err(StoreError::TryAgainLater)),
+            "put into an already-flushed bucket must fail with TryAgainLater, got {res:?}"
+        );
+
+        // Verify h[1] was not orphaned in BUCKET_DIGESTS and b0 remains clean.
+        clock_val.store(b0.saturating_add(3600), Ordering::SeqCst);
+        let got = store.get(&[h[1]]).expect("get h[1]");
+        assert_eq!(got[0].error_code, ERROR_NOT_FOUND);
+        let (_, r_later) = store.put(&[h[1]]).expect("put h[1] in next hour");
+        assert_eq!(r_later[0].error_code, ERROR_OK);
     }
 }
