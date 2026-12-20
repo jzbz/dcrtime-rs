@@ -12,13 +12,12 @@ use std::path::{Path, PathBuf};
 use dcrtime_api::{
     DEFAULT_MAINNET_DCRDATA_TX_URL, DEFAULT_MAINNET_TIME_HOST, DEFAULT_MAINNET_TIME_PORT,
     DEFAULT_TESTNET_DCRDATA_TX_URL, DEFAULT_TESTNET_TIME_HOST, DEFAULT_TESTNET_TIME_PORT,
-    decode_sha256_hex, encode_hex_lower, format_unix_date_utc, is_valid_sha256_hex,
-    is_valid_timestamp_str, is_zero_hash_hex, v1, v2,
+    app_data_dir, clean_and_expand_path, decode_sha256_hex, encode_hex_lower, format_unix_date_utc,
+    is_valid_sha256_hex, is_valid_timestamp_str, is_zero_hash_hex, v1, v2,
 };
 use dcrtime_merkle::{Branch, Digest, verify_digest_inclusion};
 use dcrtime_net::dcrdata::verify_dcrdata_anchor;
 use dcrtime_net::http_client::{HttpResponse, SyncHttpClient, extract_json_error};
-use dcrtimed::config::{app_data_dir, clean_and_expand_path};
 use sha2::{Digest as _, Sha256};
 
 /// Semantic version string reported by `dcrtime` and `dcrtime_checker`.

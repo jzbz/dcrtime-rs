@@ -5,7 +5,6 @@
 
 //! Go-compatible CLI flag and INI configuration parser for `dcrtimed`.
 
-use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,7 @@ use std::time::Duration;
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
 use dcrtime_api::{DEFAULT_MAINNET_TIME_PORT, DEFAULT_TESTNET_TIME_PORT};
+pub use dcrtime_api::{app_data_dir, clean_and_expand_path};
 use zeroize::Zeroizing;
 
 use crate::logging::{SUBSYSTEMS, validate_debug_level};
@@ -560,107 +560,6 @@ impl Config {
             server_limits,
         })))
     }
-}
-
-/// Platform default application data directory matching `btcutil.AppDataDir`.
-#[must_use]
-pub fn app_data_dir(app_name: &str, roaming: bool) -> PathBuf {
-    let _ = roaming;
-    let trimmed = app_name.trim_start_matches('.');
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut cap = String::new();
-        let mut chars = trimmed.chars();
-        if let Some(first) = chars.next() {
-            for c in first.to_uppercase() {
-                cap.push(c);
-            }
-            cap.push_str(chars.as_str());
-        }
-        home.join("Library").join("Application Support").join(cap)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let base = env::var_os("LOCALAPPDATA")
-            .or_else(|| env::var_os("APPDATA"))
-            .map(PathBuf::from)
-            .unwrap_or(home);
-        let mut cap = String::new();
-        let mut chars = trimmed.chars();
-        if let Some(first) = chars.next() {
-            for c in first.to_uppercase() {
-                cap.push(c);
-            }
-            cap.push_str(chars.as_str());
-        }
-        base.join(cap)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        home.join(format!(".{}", trimmed.to_ascii_lowercase()))
-    }
-}
-
-/// Expands leading `~` and `$ENV` / `${ENV}` placeholders in a filesystem path.
-#[must_use]
-pub fn clean_and_expand_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    let expanded_tilde = if trimmed == "~" {
-        env::var("HOME").unwrap_or_else(|_| "~".to_string())
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        match env::var("HOME") {
-            Ok(home) => format!("{home}/{rest}"),
-            Err(_) => trimmed.to_string(),
-        }
-    } else {
-        trimmed.to_string()
-    };
-
-    let mut out = String::with_capacity(expanded_tilde.len());
-    let chars: Vec<char> = expanded_tilde.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '$' {
-            let next = i.saturating_add(1);
-            if next < chars.len() && chars[next] == '{' {
-                let mut end = next.saturating_add(1);
-                while end < chars.len() && chars[end] != '}' {
-                    end = end.saturating_add(1);
-                }
-                if end < chars.len() {
-                    let var: String = chars[next.saturating_add(1)..end].iter().collect();
-                    if let Ok(val) = env::var(&var) {
-                        out.push_str(&val);
-                    }
-                    i = end.saturating_add(1);
-                    continue;
-                }
-            } else {
-                let mut end = next;
-                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
-                {
-                    end = end.saturating_add(1);
-                }
-                if end > next {
-                    let var: String = chars[next..end].iter().collect();
-                    if let Ok(val) = env::var(&var) {
-                        out.push_str(&val);
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i = i.saturating_add(1);
-    }
-
-    PathBuf::from(out)
 }
 
 /// Normalizes a `host[:port]` or `:port` string by filling in `default_port`
