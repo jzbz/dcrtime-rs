@@ -32,13 +32,13 @@ use dcrtimed_wallet::grpc::{GrpcAnchorWallet, GrpcWalletConfig};
 use dcrtimed_wallet::{AnchorWallet, DEFAULT_WALLET_MIN_CONF};
 use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -46,6 +46,8 @@ use crate::config::{Config, ServerLimits};
 use crate::logging::{Level, Logger, Subsystem};
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IN_FLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 16;
 const MAX_API_TOKEN_BYTES: usize = 4096;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const GRACEFUL_CONN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -115,6 +117,8 @@ struct AppState {
     api_versions: Vec<u32>,
     mode: ServerMode,
     limits: ServerLimits,
+    in_flight_requests: Arc<Semaphore>,
+    body_bytes_semaphore: Arc<Semaphore>,
     logger: Arc<Logger>,
 }
 
@@ -223,10 +227,15 @@ impl DcrtimedServer {
         }
 
         let max_conns = cfg.server_limits.max_connections.max(1);
+        let body_budget = max_conns
+            .saturating_mul(MAX_REQUEST_BODY_BYTES)
+            .min(MAX_IN_FLIGHT_BODY_BYTES);
         let state = Arc::new(AppState {
             api_versions: cfg.api_versions.clone(),
             mode,
             limits: cfg.server_limits.clone(),
+            in_flight_requests: Arc::new(Semaphore::new(max_conns)),
+            body_bytes_semaphore: Arc::new(Semaphore::new(body_budget)),
             logger: Arc::clone(&logger),
         });
 
@@ -331,7 +340,7 @@ impl DcrtimedServer {
                                         builder
                                             .http2()
                                             .timer(TokioTimer::new())
-                                            .max_concurrent_streams(64)
+                                            .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
                                             .keep_alive_interval(Some(st_conn.limits.header_read_timeout))
                                             .keep_alive_timeout(st_conn.limits.tls_handshake_timeout);
 
@@ -618,6 +627,48 @@ fn build_store_backend(cfg: &Config, logger: &Arc<Logger>) -> Result<Arc<dyn Bac
     Ok(Arc::new(backend))
 }
 
+enum BodyReadError {
+    TooLarge,
+    MemoryBudgetExceeded,
+    ReadFailed,
+}
+
+async fn read_body_with_budget(
+    mut body: Incoming,
+    max_bytes: usize,
+    budget: &Arc<Semaphore>,
+) -> Result<(Bytes, Option<OwnedSemaphorePermit>), BodyReadError> {
+    let mut buf = Vec::new();
+    let mut held_permit: Option<OwnedSemaphorePermit> = None;
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| BodyReadError::ReadFailed)?;
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                continue;
+            }
+            let next_len = buf
+                .len()
+                .checked_add(data.len())
+                .ok_or(BodyReadError::TooLarge)?;
+            if next_len > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            let chunk_permits = u32::try_from(data.len()).map_err(|_| BodyReadError::TooLarge)?;
+            let permit = Arc::clone(budget)
+                .try_acquire_many_owned(chunk_permits)
+                .map_err(|_| BodyReadError::MemoryBudgetExceeded)?;
+            match &mut held_permit {
+                Some(existing) => existing.merge(permit),
+                None => held_permit = Some(permit),
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+
+    Ok((Bytes::from(buf), held_permit))
+}
+
 async fn handle_request(
     state: Arc<AppState>,
     peer_addr: SocketAddr,
@@ -638,20 +689,30 @@ async fn handle_request(
         );
     }
 
-    let body_bytes = match tokio::time::timeout(
+    let Ok(_req_permit) = Arc::clone(&state.in_flight_requests).try_acquire_owned() else {
+        return add_cors(json_error(StatusCode::SERVICE_UNAVAILABLE, "server busy"));
+    };
+
+    let (body_bytes, _body_permit) = match tokio::time::timeout(
         state.limits.body_read_timeout,
-        Limited::new(body, MAX_REQUEST_BODY_BYTES).collect(),
+        read_body_with_budget(body, MAX_REQUEST_BODY_BYTES, &state.body_bytes_semaphore),
     )
     .await
     {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) => {
-            if err.is::<LengthLimitError>() {
-                return add_cors(json_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                ));
-            }
+        Ok(Ok(res)) => res,
+        Ok(Err(BodyReadError::TooLarge)) => {
+            return add_cors(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+        Ok(Err(BodyReadError::MemoryBudgetExceeded)) => {
+            return add_cors(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: request body buffer limit exceeded",
+            ));
+        }
+        Ok(Err(BodyReadError::ReadFailed)) => {
             return add_cors(json_error(
                 StatusCode::BAD_REQUEST,
                 "failed to read request body",
@@ -2285,6 +2346,127 @@ mod tests {
         .unwrap();
         assert_eq!(resp.status, 200);
 
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http2_multiplexed_streams_respect_global_in_flight_limit() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use hyper::body::{Body, Frame};
+        use rustls::pki_types::ServerName;
+        use tokio::net::TcpStream;
+        use tokio::sync::mpsc;
+        use tokio_rustls::TlsConnector;
+
+        struct ChannelBody {
+            rx: mpsc::Receiver<Bytes>,
+        }
+
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                match self.rx.poll_recv(cx) {
+                    Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            RedbBackend::open(&dir.path().join("data"), RedbBackendConfig::default()).unwrap(),
+        );
+        let mut cfg = test_config(dir.path(), None, None);
+        cfg.server_limits.max_connections = 2;
+        cfg.server_limits.header_read_timeout = Duration::from_secs(5);
+        cfg.server_limits.body_read_timeout = Duration::from_secs(5);
+
+        let srv = DcrtimedServer::start(cfg, Logger::silent(), Some(backend as Arc<dyn Backend>))
+            .await
+            .expect("start server");
+        let addr = srv.addrs()[0];
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+
+        let tls_cfg = build_pinned_client_tls_config(&ca, None, vec![b"h2".to_vec()]).unwrap();
+        let connector = TlsConnector::from(tls_cfg);
+        let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        let tls = connector
+            .connect(ServerName::from(addr.ip()), tcp)
+            .await
+            .expect("tls connect");
+
+        let (mut sender, h2_conn) = hyper::client::conn::http2::handshake::<_, _, ChannelBody>(
+            TokioExecutor::new(),
+            TokioIo::new(tls),
+        )
+        .await
+        .expect("h2 handshake");
+        let conn_task = tokio::spawn(h2_conn);
+
+        // Hold 2 HTTP/2 streams in flight (saturating max_connections = 2).
+        let (tx1, rx1) = mpsc::channel(2);
+        let (tx2, rx2) = mpsc::channel(2);
+        tx1.send(Bytes::from_static(b"{")).await.unwrap();
+        tx2.send(Bytes::from_static(b"{")).await.unwrap();
+
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/status")
+            .body(ChannelBody { rx: rx1 })
+            .unwrap();
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/status")
+            .body(ChannelBody { rx: rx2 })
+            .unwrap();
+        let fut1 = sender.send_request(req1);
+        let fut2 = sender.send_request(req2);
+
+        // Give the server a brief moment to enter handle_request on both streams.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // A 3rd multiplexed stream on the same HTTP/2 connection exceeds the server-wide
+        // in-flight limit (max_connections = 2) and must be rejected with 503.
+        let (_tx3, rx3) = mpsc::channel(1);
+        drop(_tx3);
+        let req3 = Request::builder()
+            .method(Method::GET)
+            .uri("/version")
+            .body(ChannelBody { rx: rx3 })
+            .unwrap();
+        let resp3 = sender.send_request(req3).await.expect("send 3rd stream");
+        assert_eq!(
+            resp3.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "3rd concurrent HTTP/2 stream must be rejected with 503 when global in-flight cap is full"
+        );
+
+        // Release the 2 held streams and verify subsequent requests succeed again.
+        drop(tx1);
+        drop(tx2);
+        let _ = fut1.await;
+        let _ = fut2.await;
+
+        let (_tx4, rx4) = mpsc::channel(1);
+        drop(_tx4);
+        let req4 = Request::builder()
+            .method(Method::GET)
+            .uri("/version")
+            .body(ChannelBody { rx: rx4 })
+            .unwrap();
+        let resp4 = sender.send_request(req4).await.expect("send 4th stream");
+        assert_eq!(resp4.status(), StatusCode::OK);
+
+        drop(sender);
+        let _ = conn_task.await;
         srv.shutdown().await;
     }
 }
