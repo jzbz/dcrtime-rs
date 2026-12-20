@@ -133,6 +133,8 @@ pub struct DcrtimedServer {
     addrs: Vec<SocketAddr>,
     backend: Option<Arc<dyn Backend>>,
     shutdown_tx: watch::Sender<bool>,
+    conn_semaphore: Arc<Semaphore>,
+    max_connections: usize,
     tasks: Vec<JoinHandle<()>>,
     logger: Arc<Logger>,
 }
@@ -275,6 +277,9 @@ impl DcrtimedServer {
                                     let mut conn_rx = rx.clone();
                                     tokio::spawn(async move {
                                         let _permit = permit;
+                                        if *conn_rx.borrow() {
+                                            return;
+                                        }
                                         let tls_res = tokio::select! {
                                             changed = conn_rx.changed() => {
                                                 if changed.is_err() || *conn_rx.borrow() {
@@ -340,6 +345,15 @@ impl DcrtimedServer {
 
                                         let conn = builder.serve_connection(io, svc);
                                         tokio::pin!(conn);
+                                        if *conn_rx.borrow() {
+                                            conn.as_mut().graceful_shutdown();
+                                            let _ = tokio::time::timeout(
+                                                GRACEFUL_CONN_DRAIN_TIMEOUT,
+                                                conn,
+                                            )
+                                            .await;
+                                            return;
+                                        }
                                         tokio::select! {
                                             res = conn.as_mut() => {
                                                 if let Err(err) = res
@@ -454,6 +468,8 @@ impl DcrtimedServer {
             addrs,
             backend: backend_opt,
             shutdown_tx,
+            conn_semaphore,
+            max_connections: max_conns,
             tasks,
             logger,
         })
@@ -478,6 +494,10 @@ impl DcrtimedServer {
         for task in self.tasks {
             let _ = task.await;
         }
+        let drain_timeout = GRACEFUL_CONN_DRAIN_TIMEOUT.saturating_add(Duration::from_millis(250));
+        let max_permits = u32::try_from(self.max_connections).unwrap_or(u32::MAX);
+        let _ = tokio::time::timeout(drain_timeout, self.conn_semaphore.acquire_many(max_permits))
+            .await;
         if let Some(backend) = self.backend {
             let _ = tokio::task::spawn_blocking(move || backend.close()).await;
         }
@@ -2595,5 +2615,119 @@ mod tests {
 
         proxy_srv.shutdown().await;
         store_srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_in_flight_request_before_closing_backend() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        struct ShutdownOrderBackend {
+            inner: RedbBackend,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            closed: Arc<AtomicBool>,
+            closed_before_get_finished: Arc<AtomicBool>,
+        }
+
+        impl Backend for ShutdownOrderBackend {
+            fn get(&self, digests: &[Digest]) -> Result<Vec<GetResult>, StoreError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                if self.closed.load(Ordering::SeqCst) {
+                    self.closed_before_get_finished
+                        .store(true, Ordering::SeqCst);
+                }
+                self.inner.get(digests)
+            }
+            fn get_timestamps(
+                &self,
+                timestamps: &[i64],
+            ) -> Result<Vec<TimestampResult>, StoreError> {
+                self.inner.get_timestamps(timestamps)
+            }
+            fn last_digests(&self, n: i32) -> Result<Vec<GetResult>, StoreError> {
+                self.inner.last_digests(n)
+            }
+            fn put(
+                &self,
+                hashes: &[Digest],
+            ) -> Result<(i64, Vec<dcrtimed_store::PutResult>), StoreError> {
+                self.inner.put(hashes)
+            }
+            fn do_flush(&self) -> Result<usize, StoreError> {
+                self.inner.do_flush()
+            }
+            fn dump(&self, writer: &mut dyn io::Write, verbose: bool) -> Result<(), StoreError> {
+                self.inner.dump(writer, verbose)
+            }
+            fn fsck(&self, options: &dcrtimed_store::FsckOptions) -> Result<(), StoreError> {
+                self.inner.fsck(options)
+            }
+            fn get_balance(&self) -> Result<dcrtimed_store::GetBalanceResult, StoreError> {
+                self.inner.get_balance()
+            }
+            fn last_anchor(&self) -> Result<dcrtimed_store::LastAnchorResult, StoreError> {
+                self.inner.last_anchor()
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::SeqCst);
+                self.inner.close();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner =
+            RedbBackend::open(&dir.path().join("data"), RedbBackendConfig::default()).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_before_get_finished = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(ShutdownOrderBackend {
+            inner,
+            entered_tx: Mutex::new(Some(entered_tx)),
+            closed: Arc::clone(&closed),
+            closed_before_get_finished: Arc::clone(&closed_before_get_finished),
+        });
+
+        let srv = DcrtimedServer::start(
+            test_config(dir.path(), None, None),
+            Logger::silent(),
+            Some(backend as Arc<dyn Backend>),
+        )
+        .await
+        .expect("start server");
+        let addr = srv.addrs()[0];
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+        let digest_hex = encode_hex_lower(&[0x77u8; 32]);
+
+        let req_task = tokio::task::spawn_blocking(move || {
+            let client = SyncHttpClient::new(Some(&ca), false).unwrap();
+            client
+                .get(&format!("https://{addr}/v2/verify?digest={digest_hex}"))
+                .unwrap()
+        });
+
+        // Wait until the handler is actively inside Backend::get.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("request entered Backend::get");
+        })
+        .await
+        .unwrap();
+
+        srv.shutdown().await;
+        let resp = req_task.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "backend must be closed after shutdown"
+        );
+        assert!(
+            !closed_before_get_finished.load(Ordering::SeqCst),
+            "shutdown() must wait for active HTTP connection tasks to finish before calling backend.close()"
+        );
     }
 }
