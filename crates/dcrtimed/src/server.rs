@@ -250,24 +250,8 @@ impl DcrtimedServer {
             let mut rx = shutdown_rx.clone();
             let handle = tokio::spawn(async move {
                 loop {
-                    let permit = tokio::select! {
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                break;
-                            }
-                            continue;
-                        }
-                        acquired = Arc::clone(&sem).acquire_owned() => {
-                            match acquired {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            }
-                        }
-                    };
-
                     tokio::select! {
                         changed = rx.changed() => {
-                            drop(permit);
                             if changed.is_err() || *rx.borrow() {
                                 break;
                             }
@@ -275,6 +259,16 @@ impl DcrtimedServer {
                         accepted = listener.accept() => {
                             match accepted {
                                 Ok((stream, peer_addr)) => {
+                                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                        if st.logger.is_enabled(Subsystem::Dcrt, Level::Debug) {
+                                            st.logger.debug(
+                                                Subsystem::Dcrt,
+                                                &format!("Connection limit reached; closing {peer_addr}"),
+                                            );
+                                        }
+                                        drop(stream);
+                                        continue;
+                                    };
                                     let _ = stream.set_nodelay(true);
                                     let acc_conn = acc.clone();
                                     let st_conn = Arc::clone(&st);
@@ -389,7 +383,6 @@ impl DcrtimedServer {
                                     });
                                 }
                                 Err(err) => {
-                                    drop(permit);
                                     st.logger.warn(
                                         Subsystem::Dcrt,
                                         &format!("TCP accept error: {err}"),
@@ -2467,6 +2460,54 @@ mod tests {
 
         drop(sender);
         let _ = conn_task.await;
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_listener_does_not_starve_sibling_when_max_connections_is_small() {
+        use tokio::net::TcpStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            RedbBackend::open(&dir.path().join("data"), RedbBackendConfig::default()).unwrap(),
+        );
+        let mut cfg = test_config(dir.path(), None, None);
+        cfg.listeners = vec!["127.0.0.1:0".to_string(), "127.0.0.1:0".to_string()];
+        cfg.server_limits.max_connections = 2;
+        cfg.server_limits.tls_handshake_timeout = Duration::from_secs(5);
+
+        let srv = DcrtimedServer::start(cfg, Logger::silent(), Some(backend as Arc<dyn Backend>))
+            .await
+            .expect("start dual-listener server");
+        let addrs = srv.addrs().to_vec();
+        assert_eq!(addrs.len(), 2);
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+
+        // Give both listener accept loops a moment to enter their steady state.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Occupy 1 connection slot on listener 0 (1 of 2 allowed active connections).
+        let _held = TcpStream::connect(addrs[0]).await.expect("connect held");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Listener 0 must still be able to serve a 2nd concurrent connection because
+        // idle listener 1 must not be hoarding the remaining permit before accept().
+        let addr0 = addrs[0];
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || {
+                let client = SyncHttpClient::new(Some(&ca), false).unwrap();
+                client.get(&format!("https://{addr0}/version"))
+            }),
+        )
+        .await;
+        let resp = res
+            .expect("listener 0 must not starve due to idle sibling pre-acquiring permit")
+            .unwrap()
+            .expect("GET /version should succeed");
+        assert_eq!(resp.status, 200);
+
+        drop(_held);
         srv.shutdown().await;
     }
 }
