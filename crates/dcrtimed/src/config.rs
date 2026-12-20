@@ -279,18 +279,21 @@ impl Config {
             .map(clean_and_expand_path)
             .unwrap_or_else(|| default_home.clone());
 
+        let explicit_config = cli.config_file.is_some();
         let config_file = cli
             .config_file
             .as_deref()
             .map(clean_and_expand_path)
             .unwrap_or_else(|| app_data.join(DEFAULT_CONFIG_FILENAME));
 
-        let mut merged = if config_file.is_file() {
-            let raw = fs::read_to_string(&config_file)
-                .map_err(|err| format!("read config file {}: {err}", config_file.display()))?;
-            RawOptions::parse_ini(&raw)?
-        } else {
-            RawOptions::default()
+        let mut merged = match fs::read_to_string(&config_file) {
+            Ok(raw) => RawOptions::parse_ini(&raw)?,
+            Err(err) if !explicit_config && err.kind() == std::io::ErrorKind::NotFound => {
+                RawOptions::default()
+            }
+            Err(err) => {
+                return Err(format!("read config file {}: {err}", config_file.display()));
+            }
         };
 
         merged.overlay(cli);
@@ -1318,5 +1321,45 @@ mod tests {
             normalize_address("[::1]:19558", "9111").unwrap(),
             "[::1]:19558"
         );
+    }
+
+    #[test]
+    fn missing_explicit_configfile_returns_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_cert = dir.path().join("store.cert");
+        fs::write(&store_cert, b"dummy").expect("write cert");
+        let missing = dir.path().join("does-not-exist.conf");
+        let args: Vec<String> = vec![
+            "-C",
+            missing.to_str().unwrap(),
+            "-A",
+            dir.path().to_str().unwrap(),
+            "--storehost",
+            "127.0.0.1:49152",
+            "--storecert",
+            store_cert.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+        let err = Config::load(&args).expect_err(
+            "explicit missing --configfile must fail instead of falling back to defaults",
+        );
+        assert!(err.contains("read config file"), "{err}");
+
+        // Default config discovery still succeeds when dcrtimed.conf is absent.
+        let default_args: Vec<String> = vec![
+            "-A",
+            dir.path().to_str().unwrap(),
+            "--storehost",
+            "127.0.0.1:49152",
+            "--storecert",
+            store_cert.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+        assert!(Config::load(&default_args).is_ok());
     }
 }
