@@ -317,12 +317,15 @@ fn cmd_last_digests(
     write_debug_request(opts, "POST", &url, std::str::from_utf8(&payload).ok(), out)?;
     let resp = client.post_json(&url, &payload)?;
     ensure_http_ok(&resp)?;
+    let reply: v2::LastDigestsReply = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("decode last-digests reply: {e}"))?;
+    for vd in &reply.digests {
+        verify_v2_verify_digest(vd, None)?;
+    }
     if opts.json {
         write_pretty_json(&resp.body, out)?;
         return Ok(());
     }
-    let reply: v2::LastDigestsReply = serde_json::from_slice(&resp.body)
-        .map_err(|e| format!("decode last-digests reply: {e}"))?;
     if reply.digests.is_empty() {
         writeln!(out, "No digests found").map_err(|e| e.to_string())?;
         return Ok(());
@@ -491,18 +494,16 @@ fn cmd_verify(
         ensure_http_ok(&resp)?;
         let reply: v1::VerifyReply =
             serde_json::from_slice(&resp.body).map_err(|e| format!("decode v1 verify: {e}"))?;
-        // Verify any returned Merkle proofs before printing
-        for vd in &reply.digests {
-            if vd.result == v1::RESULT_OK
-                && !vd.chain_information.merkle_root.is_empty()
-                && !is_zero_hash_hex(&vd.chain_information.merkle_root)
-            {
-                verify_hex_merkle_proof(
-                    &vd.digest,
-                    &vd.chain_information.merkle_root,
-                    &vd.chain_information.merkle_path,
-                )?;
-            }
+        if reply.digests.len() != digests.len() {
+            return Err(format!(
+                "v1 verify reply digest count mismatch: expected {}, got {}",
+                digests.len(),
+                reply.digests.len()
+            ));
+        }
+        // Verify digest binding and any returned/required Merkle proofs before printing
+        for (vd, (expected, _)) in reply.digests.iter().zip(&digests) {
+            verify_v1_verify_digest(vd, Some(expected))?;
         }
         if opts.json {
             write_pretty_json(&resp.body, out)?;
@@ -541,16 +542,13 @@ fn cmd_verify(
         ensure_http_ok(&resp)?;
         let reply: v2::VerifyReply =
             serde_json::from_slice(&resp.body).map_err(|e| format!("decode v2 verify: {e}"))?;
-        if !reply.digest.digest.is_empty()
-            && reply.digest.result == v2::RESULT_OK
-            && !reply.digest.chain_information.merkle_root.is_empty()
-            && !is_zero_hash_hex(&reply.digest.chain_information.merkle_root)
-        {
-            verify_hex_merkle_proof(
-                &reply.digest.digest,
-                &reply.digest.chain_information.merkle_root,
-                &reply.digest.chain_information.merkle_path,
-            )?;
+        if let Some((expected, _)) = digests.first() {
+            if reply.digest.digest.is_empty() {
+                return Err(format!(
+                    "v2 verify reply missing digest for requested {expected}"
+                ));
+            }
+            verify_v2_verify_digest(&reply.digest, Some(expected))?;
         }
         if opts.json {
             write_pretty_json(&resp.body, out)?;
@@ -587,17 +585,15 @@ fn cmd_verify(
     ensure_http_ok(&resp)?;
     let reply: v2::VerifyBatchReply =
         serde_json::from_slice(&resp.body).map_err(|e| format!("decode v2 verify batch: {e}"))?;
-    for vd in &reply.digests {
-        if vd.result == v2::RESULT_OK
-            && !vd.chain_information.merkle_root.is_empty()
-            && !is_zero_hash_hex(&vd.chain_information.merkle_root)
-        {
-            verify_hex_merkle_proof(
-                &vd.digest,
-                &vd.chain_information.merkle_root,
-                &vd.chain_information.merkle_path,
-            )?;
-        }
+    if reply.digests.len() != digests.len() {
+        return Err(format!(
+            "v2 verify batch reply digest count mismatch: expected {}, got {}",
+            digests.len(),
+            reply.digests.len()
+        ));
+    }
+    for (vd, (expected, _)) in reply.digests.iter().zip(&digests) {
+        verify_v2_verify_digest(vd, Some(expected))?;
     }
     if opts.json {
         write_pretty_json(&resp.body, out)?;
@@ -618,6 +614,69 @@ fn cmd_verify(
             vt.collection_information.chain_timestamp
         )
         .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn verify_v1_verify_digest(
+    vd: &v1::VerifyDigest,
+    expected_digest: Option<&str>,
+) -> Result<(), String> {
+    if let Some(expected) = expected_digest
+        && !vd.digest.eq_ignore_ascii_case(expected)
+    {
+        return Err(format!(
+            "server returned digest {} for requested digest {expected}",
+            vd.digest
+        ));
+    }
+    if vd.result != v1::RESULT_OK {
+        return Ok(());
+    }
+    let ci = &vd.chain_information;
+    let has_anchor_claim = ci.chain_timestamp > 0
+        || (!ci.transaction.is_empty() && !is_zero_hash_hex(&ci.transaction));
+    let has_root = !ci.merkle_root.is_empty() && !is_zero_hash_hex(&ci.merkle_root);
+    if has_anchor_claim && !has_root {
+        return Err(format!(
+            "server claimed anchored/confirming digest {} without a valid merkle root",
+            vd.digest
+        ));
+    }
+    if has_root {
+        verify_hex_merkle_proof(&vd.digest, &ci.merkle_root, &ci.merkle_path)?;
+    }
+    Ok(())
+}
+
+fn verify_v2_verify_digest(
+    vd: &v2::VerifyDigest,
+    expected_digest: Option<&str>,
+) -> Result<(), String> {
+    if let Some(expected) = expected_digest
+        && !vd.digest.eq_ignore_ascii_case(expected)
+    {
+        return Err(format!(
+            "server returned digest {} for requested digest {expected}",
+            vd.digest
+        ));
+    }
+    if vd.result != v2::RESULT_OK {
+        return Ok(());
+    }
+    let ci = &vd.chain_information;
+    let has_anchor_claim = ci.chain_timestamp > 0
+        || ci.confirmations.is_some()
+        || (!ci.transaction.is_empty() && !is_zero_hash_hex(&ci.transaction));
+    let has_root = !ci.merkle_root.is_empty() && !is_zero_hash_hex(&ci.merkle_root);
+    if has_anchor_claim && !has_root {
+        return Err(format!(
+            "server claimed anchored/flushed digest {} without a valid merkle root",
+            vd.digest
+        ));
+    }
+    if has_root {
+        verify_hex_merkle_proof(&vd.digest, &ci.merkle_root, &ci.merkle_path)?;
     }
     Ok(())
 }
@@ -1168,4 +1227,151 @@ Options:
   -V, --version           Display version and exit
   --help                  Show this help message
 "
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve_single_json_response(body: String) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn verify_and_last_digests_reject_mismatched_digest_and_missing_proof() {
+        let requested = [0x11u8; 32];
+        let other = [0x22u8; 32];
+        let requested_hex = encode_hex_lower(&requested);
+        let other_hex = encode_hex_lower(&other);
+        let tx_hex = "a".repeat(64);
+
+        let tree = dcrtime_merkle::MerkleTree::from_leaves(&[other]).unwrap();
+        let other_root_hex = encode_hex_lower(&tree.root());
+        let other_branch = tree.auth_path(&other);
+
+        // 1. Server returns a valid proof for a DIFFERENT digest than requested.
+        let mismatched_reply = serde_json::to_string(&v2::VerifyReply {
+            id: CLIENT_ID.to_string(),
+            digest: v2::VerifyDigest {
+                digest: other_hex.clone(),
+                server_timestamp: 1_700_000_000,
+                flush_timestamp: 1_700_000_000,
+                result: v2::RESULT_OK,
+                chain_information: v2::ChainInformation {
+                    chain_timestamp: 1_700_004_000,
+                    transaction: tx_hex.clone(),
+                    merkle_root: other_root_hex,
+                    merkle_path: other_branch,
+                    confirmations: Some(6),
+                    min_confirmations: 6,
+                },
+            },
+            timestamp: v2::VerifyTimestamp::default(),
+        })
+        .unwrap();
+        let (url1, h1) = serve_single_json_response(mismatched_reply);
+        let mut out1 = Vec::new();
+        let res1 = run_dcrtime(
+            &[
+                "-h".to_string(),
+                url1,
+                "-v".to_string(),
+                "-digest".to_string(),
+                requested_hex.clone(),
+            ],
+            &mut out1,
+        );
+        h1.join().unwrap();
+        assert!(
+            res1.is_err(),
+            "mismatched returned digest must be rejected, got stdout: {}",
+            String::from_utf8_lossy(&out1)
+        );
+
+        // 2. Server claims anchored digest with empty merkle_root (skipping Merkle proof).
+        let missing_root_reply = serde_json::to_string(&v2::VerifyReply {
+            id: CLIENT_ID.to_string(),
+            digest: v2::VerifyDigest {
+                digest: requested_hex.clone(),
+                server_timestamp: 1_700_000_000,
+                flush_timestamp: 1_700_000_000,
+                result: v2::RESULT_OK,
+                chain_information: v2::ChainInformation {
+                    chain_timestamp: 1_700_004_000,
+                    transaction: tx_hex.clone(),
+                    merkle_root: String::new(),
+                    merkle_path: dcrtime_merkle::Branch::default(),
+                    confirmations: Some(6),
+                    min_confirmations: 6,
+                },
+            },
+            timestamp: v2::VerifyTimestamp::default(),
+        })
+        .unwrap();
+        let (url2, h2) = serve_single_json_response(missing_root_reply);
+        let mut out2 = Vec::new();
+        let res2 = run_dcrtime(
+            &[
+                "-h".to_string(),
+                url2,
+                "-v".to_string(),
+                "-digest".to_string(),
+                requested_hex,
+            ],
+            &mut out2,
+        );
+        h2.join().unwrap();
+        assert!(
+            res2.is_err(),
+            "anchored reply without merkle_root must be rejected, got stdout: {}",
+            String::from_utf8_lossy(&out2)
+        );
+
+        // 3. -lastdigests returns an anchored entry with an invalid Merkle proof.
+        let bad_last_reply = serde_json::to_string(&v2::LastDigestsReply {
+            digests: vec![v2::VerifyDigest {
+                digest: other_hex,
+                server_timestamp: 1_700_000_000,
+                flush_timestamp: 1_700_000_000,
+                result: v2::RESULT_OK,
+                chain_information: v2::ChainInformation {
+                    chain_timestamp: 1_700_004_000,
+                    transaction: tx_hex,
+                    merkle_root: "b".repeat(64),
+                    merkle_path: dcrtime_merkle::Branch::default(),
+                    confirmations: Some(6),
+                    min_confirmations: 6,
+                },
+            }],
+        })
+        .unwrap();
+        let (url3, h3) = serve_single_json_response(bad_last_reply);
+        let mut out3 = Vec::new();
+        let res3 = run_dcrtime(
+            &["-h".to_string(), url3, "-lastdigests".to_string()],
+            &mut out3,
+        );
+        h3.join().unwrap();
+        assert!(
+            res3.is_err(),
+            "-lastdigests must verify Merkle proofs before printing Proof OK, got stdout: {}",
+            String::from_utf8_lossy(&out3)
+        );
+    }
 }
