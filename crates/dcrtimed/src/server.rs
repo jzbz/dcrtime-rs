@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -37,7 +38,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -48,6 +49,56 @@ const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_API_TOKEN_BYTES: usize = 4096;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const GRACEFUL_CONN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ActiveRequestGuard {
+    active: Arc<AtomicUsize>,
+    activity: Arc<Notify>,
+}
+
+impl ActiveRequestGuard {
+    fn new(active: Arc<AtomicUsize>, activity: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        activity.notify_one();
+        Self { active, activity }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.activity.notify_one();
+    }
+}
+
+/// Resolves once a connection has had zero active requests continuously for
+/// `idle_timeout`.
+async fn wait_until_idle_timeout(
+    active: Arc<AtomicUsize>,
+    activity: Arc<Notify>,
+    idle_timeout: Duration,
+) {
+    loop {
+        while active.load(Ordering::Acquire) > 0 {
+            activity.notified().await;
+        }
+        // Register interest before re-checking `active` so a concurrent
+        // request start cannot miss the wakeup.
+        let notified = activity.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if active.load(Ordering::Acquire) > 0 {
+            continue;
+        }
+        tokio::select! {
+            () = &mut notified => {}
+            () = tokio::time::sleep(idle_timeout) => {
+                if active.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 enum ServerMode {
     Store {
@@ -256,9 +307,18 @@ impl DcrtimedServer {
                                         };
                                         let io = TokioIo::new(tls_stream);
                                         let st_svc = Arc::clone(&st_conn);
+                                        let active_requests = Arc::new(AtomicUsize::new(0));
+                                        let activity = Arc::new(Notify::new());
+                                        let active_svc = Arc::clone(&active_requests);
+                                        let activity_svc = Arc::clone(&activity);
                                         let svc = service_fn(move |req: Request<Incoming>| {
                                             let st_req = Arc::clone(&st_svc);
+                                            let _guard = ActiveRequestGuard::new(
+                                                Arc::clone(&active_svc),
+                                                Arc::clone(&activity_svc),
+                                            );
                                             async move {
+                                                let _guard = _guard;
                                                 let resp = handle_request(st_req, peer_addr, req).await;
                                                 Ok::<_, Infallible>(resp)
                                             }
@@ -287,6 +347,24 @@ impl DcrtimedServer {
                                                         &format!("HTTP connection error from {peer_addr}: {err}"),
                                                     );
                                                 }
+                                            }
+                                            () = wait_until_idle_timeout(
+                                                Arc::clone(&active_requests),
+                                                Arc::clone(&activity),
+                                                st_conn.limits.header_read_timeout,
+                                            ) => {
+                                                if st_conn.logger.is_enabled(Subsystem::Dcrt, Level::Debug) {
+                                                    st_conn.logger.debug(
+                                                        Subsystem::Dcrt,
+                                                        &format!("Idle HTTP connection timeout from {peer_addr}"),
+                                                    );
+                                                }
+                                                conn.as_mut().graceful_shutdown();
+                                                let drain = st_conn
+                                                    .limits
+                                                    .tls_handshake_timeout
+                                                    .min(GRACEFUL_CONN_DRAIN_TIMEOUT);
+                                                let _ = tokio::time::timeout(drain, conn).await;
                                             }
                                             _ = conn_rx.changed() => {
                                                 if *conn_rx.borrow() {
@@ -2145,6 +2223,67 @@ mod tests {
         })
         .await
         .unwrap();
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_http2_connection_times_out_and_releases_permit() {
+        use rustls::pki_types::ServerName;
+        use tokio::net::TcpStream;
+        use tokio_rustls::TlsConnector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            RedbBackend::open(&dir.path().join("data"), RedbBackendConfig::default()).unwrap(),
+        );
+        let mut cfg = test_config(dir.path(), None, None);
+        cfg.server_limits.max_connections = 1;
+        cfg.server_limits.tls_handshake_timeout = Duration::from_millis(120);
+        cfg.server_limits.header_read_timeout = Duration::from_millis(150);
+        cfg.server_limits.body_read_timeout = Duration::from_millis(150);
+
+        let srv = DcrtimedServer::start(cfg, Logger::silent(), Some(backend as Arc<dyn Backend>))
+            .await
+            .expect("start server");
+        let addr = srv.addrs()[0];
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+
+        // Establish an HTTP/2 connection that stays idle while replying to server PING frames.
+        let tls_cfg = build_pinned_client_tls_config(&ca, None, vec![b"h2".to_vec()]).unwrap();
+        let connector = TlsConnector::from(tls_cfg);
+        let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        let server_name = ServerName::from(addr.ip());
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("tls connect");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+
+        let (_sender, h2_conn) = hyper::client::conn::http2::handshake::<_, _, Full<Bytes>>(
+            TokioExecutor::new(),
+            TokioIo::new(tls),
+        )
+        .await
+        .expect("h2 handshake");
+        let conn_task = tokio::spawn(h2_conn);
+
+        // Server must close the idle HTTP/2 connection shortly after header_read_timeout (150ms),
+        // even though hyper's HTTP/2 client automatically answers PING frames.
+        let closed = tokio::time::timeout(Duration::from_secs(1), conn_task).await;
+        assert!(
+            closed.is_ok(),
+            "idle HTTP/2 connection must time out and release its connection permit"
+        );
+
+        // Once closed, the single connection permit is available for another client.
+        let resp = tokio::task::spawn_blocking(move || {
+            let client = SyncHttpClient::new(Some(&ca), false).unwrap();
+            client.get(&format!("https://{addr}/version")).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
 
         srv.shutdown().await;
     }
