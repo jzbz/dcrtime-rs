@@ -1112,7 +1112,10 @@ impl Backend for RedbBackend {
                     res.flush_timestamp = fr.flush_timestamp;
                     res.anchored_timestamp = fr.chain_timestamp;
 
-                    let pending_bucket = if fr.chain_timestamp == 0 && self.cfg.wallet.is_some() {
+                    let pending_bucket = if fr.chain_timestamp == 0
+                        && fr.tx != Hash::default()
+                        && self.cfg.wallet.is_some()
+                    {
                         confirming_buckets.insert(dbts, fr.tx);
                         Some(dbts)
                     } else {
@@ -1277,7 +1280,10 @@ impl Backend for RedbBackend {
                     res.digests = fr.hashes.clone();
                     res.flush_timestamp = fr.flush_timestamp;
                     res.anchored_timestamp = fr.chain_timestamp;
-                    let pending_bucket = if fr.chain_timestamp == 0 && self.cfg.wallet.is_some() {
+                    let pending_bucket = if fr.chain_timestamp == 0
+                        && fr.tx != Hash::default()
+                        && self.cfg.wallet.is_some()
+                    {
                         confirming_buckets.insert(ts, fr.tx);
                         Some(ts)
                     } else {
@@ -1384,7 +1390,10 @@ impl Backend for RedbBackend {
                 if let Some((fr, _)) =
                     self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts)?
                 {
-                    let pending_bucket = if fr.chain_timestamp == 0 && self.cfg.wallet.is_some() {
+                    let pending_bucket = if fr.chain_timestamp == 0
+                        && fr.tx != Hash::default()
+                        && self.cfg.wallet.is_some()
+                    {
                         confirming_buckets.insert(ts, fr.tx);
                         Some(ts)
                     } else {
@@ -2900,5 +2909,89 @@ mod tests {
                 .is_some(),
             "MerkleTree must be cached after cold last_digests()"
         );
+    }
+
+    #[test]
+    fn get_timestamps_and_last_digests_skip_wallet_lookup_for_notx_buckets() {
+        struct RejectZeroTxWallet;
+
+        impl AnchorWallet for RejectZeroTxWallet {
+            fn construct_and_publish(&self, _merkle_root: Digest) -> Result<Hash, String> {
+                Ok(Hash::new(&[0xab; 32]).unwrap())
+            }
+            fn lookup_tx(&self, tx: Hash) -> Result<TxLookupResult, String> {
+                if tx == Hash::default() {
+                    return Ok(TxLookupResult {
+                        confirmations: -1,
+                        timestamp: 0,
+                        block_hash: Hash::default(),
+                        block_height: 0,
+                    });
+                }
+                Ok(TxLookupResult {
+                    confirmations: 6,
+                    timestamp: 1_700_005_000,
+                    block_hash: Hash::new(&[0xcd; 32]).unwrap(),
+                    block_height: 10,
+                })
+            }
+            fn get_balance(&self) -> Result<dcrtimed_wallet::WalletBalance, String> {
+                Ok(dcrtimed_wallet::WalletBalance::default())
+            }
+            fn close(&self) {}
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk1 = Arc::clone(&clock_val);
+
+        // Flush a bucket without a wallet (--notx -> tx == Hash::default(), chain_timestamp == 0).
+        let store_notx = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                wallet: None,
+                clock: Arc::new(move || clk1.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open notx");
+        let d = make_hashes(50, 1)[0];
+        let (b0, _) = store_notx.put(&[d]).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store_notx.do_flush().expect("flush notx"), 1);
+        drop(store_notx);
+
+        // Reopen with a wallet attached; reads of the --notx bucket must not query Hash::default().
+        let clk2 = Arc::clone(&clock_val);
+        let store_wallet = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                wallet: Some(Arc::new(RejectZeroTxWallet)),
+                clock: Arc::new(move || clk2.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("reopen with wallet");
+
+        let g = store_wallet
+            .get(&[d])
+            .expect("get must succeed on --notx bucket with wallet attached");
+        assert_eq!(g[0].error_code, ERROR_OK);
+        assert_eq!(g[0].tx, Hash::default());
+        assert_eq!(g[0].anchored_timestamp, 0);
+
+        let ts = store_wallet
+            .get_timestamps(&[b0])
+            .expect("get_timestamps must succeed on --notx bucket with wallet attached");
+        assert_eq!(ts[0].error_code, ERROR_OK);
+        assert_eq!(ts[0].tx, Hash::default());
+
+        let ld = store_wallet
+            .last_digests(5)
+            .expect("last_digests must succeed on --notx bucket with wallet attached");
+        assert_eq!(ld.len(), 1);
+        assert_eq!(ld[0].tx, Hash::default());
     }
 }
