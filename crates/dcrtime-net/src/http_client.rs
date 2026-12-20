@@ -446,6 +446,12 @@ fn read_bounded_line<R: BufRead>(
 fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, String> {
     let mut buf_reader = BufReader::new(reader);
     let status_line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP status")?;
+    if status_line.is_empty() {
+        return Err("connection closed before HTTP status line".to_string());
+    }
+    if !status_line.ends_with('\n') {
+        return Err("unexpected EOF in HTTP status line".to_string());
+    }
     let trimmed_status = status_line.trim();
     if trimmed_status.is_empty() {
         return Err("connection closed before HTTP status line".to_string());
@@ -473,7 +479,13 @@ fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, String> {
 
     loop {
         let line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP header")?;
-        if line == "\r\n" || line == "\n" || line.is_empty() {
+        if line.is_empty() {
+            return Err("unexpected EOF while reading HTTP response headers".to_string());
+        }
+        if !line.ends_with('\n') {
+            return Err("unexpected EOF in HTTP response header".to_string());
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
         header_count = header_count.saturating_add(1);
@@ -1062,5 +1074,30 @@ mod tests {
             0,
             "rejected requests must never open a TCP connection"
         );
+    }
+
+    #[test]
+    fn read_http_response_rejects_premature_eof_in_headers() {
+        // Connection drops after headers without the terminating blank CRLF line.
+        let truncated_after_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+        let res1 = read_http_response(&truncated_after_hdr[..]);
+        assert!(
+            res1.is_err(),
+            "premature EOF before blank header terminator must return Err, got {res1:?}"
+        );
+
+        // Connection drops mid-header line without trailing newline.
+        let truncated_mid_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: applicat";
+        let res2 = read_http_response(&truncated_mid_hdr[..]);
+        assert!(
+            res2.is_err(),
+            "premature EOF mid-header line must return Err, got {res2:?}"
+        );
+
+        // Valid empty-body response with terminating blank CRLF line still succeeds.
+        let valid = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+        let ok = read_http_response(&valid[..]).expect("complete headers must succeed");
+        assert_eq!(ok.status, 200);
+        assert!(ok.body.is_empty());
     }
 }
