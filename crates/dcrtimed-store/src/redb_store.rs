@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dcroxide_chainhash::Hash;
 use dcrtime_api::format_bucket_dir;
-use dcrtime_merkle::{Branch, Digest, MerkleTree};
+use dcrtime_merkle::{Branch, Digest, MAX_MERKLE_LEAVES, MerkleTree};
 use dcrtimed_wallet::{AnchorWallet, TxLookupResult};
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 
@@ -25,6 +25,10 @@ use crate::{
 
 /// Default TTL for caching unconfirmed/confirming wallet transaction lookups.
 pub const DEFAULT_TX_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(10);
+/// Default maximum digests allowed in a single hourly bucket, matching
+/// [`dcrtime_merkle::MAX_MERKLE_LEAVES`] so every flushed bucket remains
+/// verifiable by all clients.
+pub const DEFAULT_MAX_BUCKET_DIGESTS: usize = MAX_MERKLE_LEAVES as usize;
 
 const MAX_CACHED_BUCKETS: usize = 32;
 const MAX_CACHED_DIGESTS: usize = 250_000;
@@ -67,6 +71,9 @@ pub struct RedbBackendConfig {
     pub log_info: Option<LogFn>,
     /// Optional error logger callback.
     pub log_error: Option<LogFn>,
+    /// Maximum number of digests accepted in a single hourly bucket (clamped to
+    /// `1..=DEFAULT_MAX_BUCKET_DIGESTS`).
+    pub max_bucket_digests: usize,
     /// Cache TTL for confirming wallet transaction lookups (set to
     /// [`Duration::ZERO`] to disable confirming TTL caching in tests).
     pub tx_lookup_cache_ttl: Duration,
@@ -83,6 +90,7 @@ impl Default for RedbBackendConfig {
             clock: Arc::new(system_now_secs),
             log_info: None,
             log_error: None,
+            max_bucket_digests: DEFAULT_MAX_BUCKET_DIGESTS,
             tx_lookup_cache_ttl: DEFAULT_TX_LOOKUP_CACHE_TTL,
         }
     }
@@ -430,6 +438,7 @@ pub struct RedbBackend {
     lock: RwLock<()>,
     lazy_write_lock: Mutex<()>,
     unflushed_buckets: RwLock<BTreeSet<i64>>,
+    bucket_counts: Mutex<HashMap<i64, usize>>,
     flush_cache: Mutex<FlushCache>,
     tx_lookup: TxLookupCoalescer,
     in_flight_flushes: Mutex<HashSet<i64>>,
@@ -448,6 +457,7 @@ impl RedbBackend {
             lock: RwLock::new(()),
             lazy_write_lock: Mutex::new(()),
             unflushed_buckets: RwLock::new(unflushed),
+            bucket_counts: Mutex::new(HashMap::new()),
             flush_cache: Mutex::new(FlushCache::default()),
             tx_lookup: TxLookupCoalescer::default(),
             in_flight_flushes: Mutex::new(HashSet::new()),
@@ -541,6 +551,13 @@ impl RedbBackend {
             *idx = fresh;
         }
         {
+            let mut counts = self
+                .bucket_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.clear();
+        }
+        {
             let mut cache = self
                 .flush_cache
                 .lock()
@@ -561,6 +578,13 @@ impl RedbBackend {
             cache.remove(ts);
         }
         self.tx_lookup.evict(tx);
+        {
+            let mut counts = self
+                .bucket_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.remove(&ts);
+        }
         if !reset_only {
             let mut idx = self
                 .unflushed_buckets
@@ -788,6 +812,13 @@ impl RedbBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             pending.remove(&(ts, root));
+        }
+        {
+            let mut counts = self
+                .bucket_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.remove(&ts);
         }
         {
             let mut idx = self
@@ -1453,12 +1484,25 @@ impl Backend for RedbBackend {
             idx.iter().rev().copied().filter(|&b| b != ts).collect()
         };
 
+        let effective_max = self
+            .cfg
+            .max_bucket_digests
+            .clamp(1, DEFAULT_MAX_BUCKET_DIGESTS);
+        let cached_count = {
+            let counts = self
+                .bucket_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.get(&ts).copied()
+        };
+
         let wtx = self
             .db
             .begin_write()
             .map_err(|err| StoreError::Internal(format!("begin put write: {err}")))?;
-        let mut any_inserted = false;
+        let mut pending_inserts: Vec<Digest> = Vec::new();
         let ts_is_unflushed: bool;
+        let final_bucket_count: usize;
         {
             let mut buckets_tbl = wtx
                 .open_table(BUCKETS)
@@ -1477,6 +1521,25 @@ impl Backend for RedbBackend {
                 .get(ts)
                 .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
                 .is_none();
+
+            let mut bucket_count = match cached_count {
+                Some(c) => c,
+                None => {
+                    let mut c = 0usize;
+                    for item in bd_tbl
+                        .range((ts, &[0u8; 32])..=(ts, &[0xffu8; 32]))
+                        .map_err(|err| {
+                            StoreError::Internal(format!("count bucket digests: {err}"))
+                        })?
+                    {
+                        let _ = item.map_err(|err| {
+                            StoreError::Internal(format!("iter bucket digests: {err}"))
+                        })?;
+                        c = c.saturating_add(1);
+                    }
+                    c
+                }
+            };
 
             for &hash in hashes {
                 if !seen_in_batch.insert(hash) {
@@ -1535,25 +1598,43 @@ impl Backend for RedbBackend {
                     continue;
                 }
 
-                // Accept digest into current bucket
-                bd_tbl
-                    .insert((ts, &hash), ts)
-                    .map_err(|err| StoreError::Internal(format!("insert bucket_digest: {err}")))?;
-                any_inserted = true;
+                if bucket_count >= effective_max {
+                    return Err(StoreError::TryAgainLater);
+                }
+
+                // Queue digest for insertion into current bucket once capacity is validated.
+                bucket_count = bucket_count.saturating_add(1);
+                pending_inserts.push(hash);
                 results.push(PutResult {
                     digest: hash,
                     error_code: ERROR_OK,
                 });
             }
 
-            if any_inserted {
+            for hash in &pending_inserts {
+                bd_tbl
+                    .insert((ts, hash), ts)
+                    .map_err(|err| StoreError::Internal(format!("insert bucket_digest: {err}")))?;
+            }
+
+            if !pending_inserts.is_empty() {
                 buckets_tbl
                     .insert(ts, ())
                     .map_err(|err| StoreError::Internal(format!("insert bucket: {err}")))?;
             }
+            final_bucket_count = bucket_count;
         }
+        let any_inserted = !pending_inserts.is_empty();
         wtx.commit()
             .map_err(|err| StoreError::Internal(format!("commit put write: {err}")))?;
+
+        {
+            let mut counts = self
+                .bucket_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.insert(ts, final_bucket_count);
+        }
 
         if any_inserted && ts_is_unflushed {
             let mut idx = self
@@ -1841,6 +1922,7 @@ mod tests {
                 clock: Arc::new(move || clock_c.load(Ordering::SeqCst)),
                 log_info: None,
                 log_error: None,
+                max_bucket_digests: DEFAULT_MAX_BUCKET_DIGESTS,
                 tx_lookup_cache_ttl: Duration::ZERO,
             },
         )
@@ -1957,6 +2039,7 @@ mod tests {
                 clock: Arc::new(move || clock_c.load(Ordering::SeqCst)),
                 log_info: None,
                 log_error: None,
+                max_bucket_digests: DEFAULT_MAX_BUCKET_DIGESTS,
                 tx_lookup_cache_ttl: Duration::ZERO,
             },
         )
@@ -2515,5 +2598,86 @@ mod tests {
         )
         .expect("reopen");
         assert_eq!(reopened.unflushed_buckets.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn put_rejects_bucket_exceeding_max_merkle_leaves() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let count = usize::try_from(dcrtime_merkle::MAX_MERKLE_LEAVES)
+            .unwrap()
+            .saturating_add(1);
+        let hashes: Vec<Digest> = (0..count)
+            .map(|i| {
+                let mut d = [0u8; 32];
+                d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                d
+            })
+            .collect();
+        let res = store.put(&hashes).map(|(ts, v)| (ts, v.len()));
+        assert!(
+            matches!(res, Err(StoreError::TryAgainLater)),
+            "bucket exceeding MAX_MERKLE_LEAVES must be rejected with TryAgainLater, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn put_enforces_configured_max_bucket_digests_across_reopen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                max_bucket_digests: 3,
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let h = make_hashes(10, 5);
+        // First 3 digests succeed.
+        let (_, r1) = store.put(&h[..3]).expect("put 3");
+        assert!(r1.iter().all(|p| p.error_code == ERROR_OK));
+
+        // Duplicate digest when bucket is full still succeeds with ERROR_EXISTS.
+        let (_, r_dup) = store.put(&[h[0]]).expect("put dup when full");
+        assert_eq!(r_dup[0].error_code, ERROR_EXISTS);
+
+        // 4th new digest is rejected atomically with TryAgainLater.
+        assert!(matches!(store.put(&[h[3]]), Err(StoreError::TryAgainLater)));
+
+        // Reopen preserves existing count from disk and still rejects a 4th digest in the same hour.
+        drop(store);
+        let clk2 = Arc::clone(&clock_val);
+        let reopened = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                max_bucket_digests: 3,
+                clock: Arc::new(move || clk2.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("reopen");
+        assert!(matches!(
+            reopened.put(&[h[3]]),
+            Err(StoreError::TryAgainLater)
+        ));
+
+        // Advancing to the next hourly bucket allows new digests again.
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        let (_, r_next) = reopened.put(&[h[3], h[4]]).expect("put next hour");
+        assert!(r_next.iter().all(|p| p.error_code == ERROR_OK));
     }
 }
