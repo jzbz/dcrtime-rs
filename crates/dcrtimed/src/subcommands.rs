@@ -6,9 +6,10 @@
 //! Offline administration and embedded-wallet initialization subcommands folded
 //! into `dcrtimed`: `dumpdb`, `fsck`, `unflush`, `timestamp`, and `initwallet`.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dcrtime_api::{
     DEFAULT_MAINNET_DCRDATA_TX_URL, DEFAULT_TESTNET_DCRDATA_TX_URL, encode_hex_lower,
@@ -16,7 +17,7 @@ use dcrtime_api::{
 };
 use dcrtimed_store::dump::write_flush_record_human;
 use dcrtimed_store::redb_store::RedbBackend;
-use dcrtimed_store::{Backend as _, FsckOptions};
+use dcrtimed_store::{Backend as _, FsckOptions, resolve_db_file};
 use dcrtimed_wallet::embedded::EmbeddedPurseWallet;
 use zeroize::Zeroizing;
 
@@ -105,11 +106,52 @@ pub fn run_dumpdb(args: &[String]) -> Result<(), String> {
             source.ok_or_else(|| "--source <dump.json> is required for --restore".to_string())?;
         let dst = destination
             .ok_or_else(|| "--destination <db-dir> is required for --restore".to_string())?;
-        let backend = RedbBackend::create_new(&dst).map_err(|e| e.to_string())?;
+        let dst_db = resolve_db_file(&dst);
+        if dst_db.exists() {
+            return Err(format!(
+                "destination database already exists: {}",
+                dst_db.display()
+            ));
+        }
+        // Open source before creating any destination directory or database file.
         let f = File::open(&src).map_err(|err| format!("open {}: {err}", src.display()))?;
-        let count = backend
-            .restore_from_reader(f, verbose)
-            .map_err(|e| e.to_string())?;
+
+        let tmp_db = make_restore_temp_path(&dst_db);
+        let backend = RedbBackend::create_new(&tmp_db).map_err(|e| {
+            let _ = fs::remove_file(&tmp_db);
+            e.to_string()
+        })?;
+        let count = match backend.restore_from_reader(f, verbose) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(backend);
+                let _ = fs::remove_file(&tmp_db);
+                return Err(err.to_string());
+            }
+        };
+        drop(backend);
+
+        // Atomically publish the restored database without clobbering any
+        // concurrently created destination file.
+        if let Err(link_err) = fs::hard_link(&tmp_db, &dst_db) {
+            if dst_db.exists() {
+                let _ = fs::remove_file(&tmp_db);
+                return Err(format!(
+                    "destination database already exists: {}",
+                    dst_db.display()
+                ));
+            }
+            if let Err(rename_err) = fs::rename(&tmp_db, &dst_db) {
+                let _ = fs::remove_file(&tmp_db);
+                return Err(format!(
+                    "finalize restored database {}: {rename_err} (link error: {link_err})",
+                    dst_db.display()
+                ));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_db);
+        }
+
         if verbose {
             println!("Restored {count} record(s) into {}", dst.display());
         }
@@ -568,4 +610,86 @@ pub fn inspect_bucket_dir(root: &Path, ts: i64) -> Result<usize, String> {
     let backend = RedbBackend::open_existing(root).map_err(|e| e.to_string())?;
     let (digests, _) = backend.inspect_bucket(ts).map_err(|e| e.to_string())?;
     Ok(digests.len())
+}
+
+fn make_restore_temp_path(dst_db: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let filename = format!(".dcrtime-restore-{pid}-{seq}.redb");
+    match dst_db.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcrtimed_store::redb_store::RedbBackendConfig;
+
+    #[test]
+    fn dumpdb_restore_leaves_no_leftover_on_missing_or_malformed_source() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_db_dir = tmp.path().join("src_db");
+        let dump_file = tmp.path().join("valid.json");
+        let bad_dump_file = tmp.path().join("malformed.json");
+        let restore_dir = tmp.path().join("restored");
+
+        // Build a valid source DB and dump it.
+        {
+            let backend =
+                RedbBackend::open(&src_db_dir, RedbBackendConfig::default()).expect("open");
+            backend.put(&[[0x42u8; 32]]).expect("put");
+            let mut f = File::create(&dump_file).expect("create dump");
+            backend.dump(&mut f, false).expect("dump");
+        }
+
+        // 1. Missing source must fail WITHOUT creating destination database.
+        let missing = tmp.path().join("does-not-exist.json");
+        let err1 = run_dumpdb(&[
+            "--restore".to_string(),
+            "--source".to_string(),
+            missing.to_str().unwrap().to_string(),
+            "--destination".to_string(),
+            restore_dir.to_str().unwrap().to_string(),
+        ])
+        .expect_err("missing source must fail");
+        assert!(err1.contains("open"), "{err1}");
+        assert!(!restore_dir.join("dcrtime.redb").exists());
+
+        // 2. Malformed dump after valid header must fail AND clean up temp DB.
+        fs::write(&bad_dump_file, "=== Root: /tmp\n{not-json\n").expect("write bad dump");
+        let _err2 = run_dumpdb(&[
+            "--restore".to_string(),
+            "--source".to_string(),
+            bad_dump_file.to_str().unwrap().to_string(),
+            "--destination".to_string(),
+            restore_dir.to_str().unwrap().to_string(),
+        ])
+        .expect_err("malformed dump must fail");
+        assert!(!restore_dir.join("dcrtime.redb").exists());
+
+        // 3. Corrected retry into the exact same destination succeeds.
+        run_dumpdb(&[
+            "--restore".to_string(),
+            "--source".to_string(),
+            dump_file.to_str().unwrap().to_string(),
+            "--destination".to_string(),
+            restore_dir.to_str().unwrap().to_string(),
+        ])
+        .expect("retry restore must succeed");
+        assert!(restore_dir.join("dcrtime.redb").is_file());
+
+        // 4. Re-running onto an existing destination is still refused.
+        let err4 = run_dumpdb(&[
+            "--restore".to_string(),
+            "--source".to_string(),
+            dump_file.to_str().unwrap().to_string(),
+            "--destination".to_string(),
+            restore_dir.to_str().unwrap().to_string(),
+        ])
+        .expect_err("existing destination must be refused");
+        assert!(err4.contains("already exists"), "{err4}");
+    }
 }

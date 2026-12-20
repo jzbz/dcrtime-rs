@@ -6,6 +6,8 @@
 //! Wire-compatible `dcrtime` REST API v2 routes, result codes, payloads, and
 //! URL-encoded form helpers.
 
+use std::fmt;
+
 use dcrtime_merkle::Branch;
 use serde::{Deserialize, Serialize};
 
@@ -342,6 +344,44 @@ pub struct LastAnchorReply {
     pub block_height: i32,
 }
 
+/// Default maximum number of `&`-delimited segments accepted by bounded form
+/// parsers on untrusted request paths.
+pub const DEFAULT_MAX_FORM_PAIRS: usize = 128;
+
+/// Default maximum total decoded bytes accepted across extracted form keys and
+/// values on untrusted request paths (64 KiB).
+pub const DEFAULT_MAX_FORM_DECODED_BYTES: usize = 64 * 1024;
+
+/// Errors returned by bounded URL-encoded form parsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormError {
+    /// Input contained more `&`-delimited segments than allowed.
+    TooManyPairs {
+        /// Configured segment cap.
+        max: usize,
+    },
+    /// Decoded form data exceeded the byte budget.
+    DecodedTooLarge {
+        /// Configured decoded byte cap.
+        max: usize,
+    },
+}
+
+impl fmt::Display for FormError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyPairs { max } => {
+                write!(f, "too many form parameters (max {max})")
+            }
+            Self::DecodedTooLarge { max } => {
+                write!(f, "form parameters exceed maximum size ({max} bytes)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FormError {}
+
 /// Parses an `application/x-www-form-urlencoded` query or body string into
 /// decoded `(key, value)` pairs.
 #[must_use]
@@ -358,6 +398,128 @@ pub fn parse_urlencoded_form(input: &str) -> Vec<(String, String)> {
         out.push((percent_decode_form(k), percent_decode_form(v)));
     }
     out
+}
+
+/// Parses an `application/x-www-form-urlencoded` string while bounding the
+/// total number of `&`-delimited segments and decoded bytes.
+///
+/// # Errors
+///
+/// Returns [`FormError::TooManyPairs`] if `input` has more than `max_pairs`
+/// segments, or [`FormError::DecodedTooLarge`] if decoded keys and values
+/// exceed `max_decoded_bytes`.
+pub fn parse_urlencoded_form_bounded(
+    input: &str,
+    max_pairs: usize,
+    max_decoded_bytes: usize,
+) -> Result<Vec<(String, String)>, FormError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut segments = 0usize;
+    let mut remaining_bytes = max_decoded_bytes;
+    for pair in input.split('&') {
+        segments = segments.saturating_add(1);
+        if segments > max_pairs {
+            return Err(FormError::TooManyPairs { max: max_pairs });
+        }
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let dk = percent_decode_form_bounded(k, &mut remaining_bytes, max_decoded_bytes)?;
+        let dv = percent_decode_form_bounded(v, &mut remaining_bytes, max_decoded_bytes)?;
+        out.push((dk, dv));
+    }
+    Ok(out)
+}
+
+/// Parses only the first occurrence of each key listed in `allowed_keys` from
+/// an `application/x-www-form-urlencoded` string while bounding raw segments
+/// and decoded bytes.
+///
+/// Unknown keys and duplicate occurrences of already-extracted keys are skipped
+/// without allocating their values, while the segment cap still aborts hostile
+/// inputs with excessive `&` delimiters immediately.
+///
+/// # Errors
+///
+/// Returns [`FormError::TooManyPairs`] if `input` has more than `max_segments`
+/// `&`-delimited segments, or [`FormError::DecodedTooLarge`] if decoded
+/// extracted keys and values exceed `max_decoded_bytes`.
+pub fn parse_urlencoded_form_keys(
+    input: &str,
+    allowed_keys: &[&str],
+    max_segments: usize,
+    max_decoded_bytes: usize,
+) -> Result<Vec<(String, String)>, FormError> {
+    if input.is_empty() || allowed_keys.is_empty() {
+        if !input.is_empty() {
+            let mut segments = 0usize;
+            for _ in input.split('&') {
+                segments = segments.saturating_add(1);
+                if segments > max_segments {
+                    return Err(FormError::TooManyPairs { max: max_segments });
+                }
+            }
+        }
+        return Ok(Vec::new());
+    }
+
+    let max_key_len = allowed_keys.iter().map(|k| k.len()).max().unwrap_or(0);
+    let max_raw_key_len = max_key_len.saturating_mul(3);
+    let mut out: Vec<(String, String)> = Vec::with_capacity(allowed_keys.len());
+    let mut segments = 0usize;
+    let mut remaining_bytes = max_decoded_bytes;
+
+    for pair in input.split('&') {
+        segments = segments.saturating_add(1);
+        if segments > max_segments {
+            return Err(FormError::TooManyPairs { max: max_segments });
+        }
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if raw_k.len() > max_raw_key_len {
+            continue;
+        }
+        // Fast path when the raw key has no percent-encoding or '+': match without allocation.
+        let matched_key = if !raw_k.as_bytes().iter().any(|&b| b == b'+' || b == b'%') {
+            allowed_keys.iter().copied().find(|&k| k == raw_k)
+        } else {
+            let mut key_budget = max_key_len;
+            match percent_decode_form_bounded(raw_k, &mut key_budget, max_key_len) {
+                Ok(decoded_k) => allowed_keys.iter().copied().find(|&k| k == decoded_k),
+                Err(_) => None,
+            }
+        };
+        let Some(canon_key) = matched_key else {
+            continue;
+        };
+        // Preserve first-value semantics without decoding duplicate values.
+        if out.iter().any(|(k, _)| k == canon_key) {
+            continue;
+        }
+        if canon_key.len() > remaining_bytes {
+            return Err(FormError::DecodedTooLarge {
+                max: max_decoded_bytes,
+            });
+        }
+        remaining_bytes = remaining_bytes.saturating_sub(canon_key.len());
+        let decoded_v =
+            percent_decode_form_bounded(raw_v, &mut remaining_bytes, max_decoded_bytes)?;
+        out.push((canon_key.to_string(), decoded_v));
+    }
+
+    Ok(out)
 }
 
 /// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded`.
@@ -386,6 +548,9 @@ pub fn form_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str>
 
 fn percent_decode_form(s: &str) -> String {
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
+        return s.to_string();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -412,7 +577,60 @@ fn percent_decode_form(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn percent_decode_form_bounded(
+    s: &str,
+    remaining_bytes: &mut usize,
+    max_total: usize,
+) -> Result<String, FormError> {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
+        if bytes.len() > *remaining_bytes {
+            return Err(FormError::DecodedTooLarge { max: max_total });
+        }
+        *remaining_bytes = remaining_bytes.saturating_sub(bytes.len());
+        return Ok(s.to_string());
+    }
+    let cap = bytes.len().min(*remaining_bytes);
+    let mut out = Vec::with_capacity(cap);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if out.len() >= *remaining_bytes {
+            return Err(FormError::DecodedTooLarge { max: max_total });
+        }
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i = i.saturating_add(1);
+            }
+            b'%' if i.saturating_add(2) < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    crate::hex_nibble(bytes[i.saturating_add(1)]),
+                    crate::hex_nibble(bytes[i.saturating_add(2)]),
+                ) {
+                    out.push((hi << 4) | lo);
+                    i = i.saturating_add(3);
+                } else {
+                    out.push(b'%');
+                    i = i.saturating_add(1);
+                }
+            }
+            other => {
+                out.push(other);
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    *remaining_bytes = remaining_bytes.saturating_sub(out.len());
+    Ok(match String::from_utf8(out) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
 fn percent_encode_form(s: &str, out: &mut String) {
@@ -474,5 +692,47 @@ mod tests {
         assert_eq!(form_get(&parsed, "id"), Some("dcrtime cli & test"));
         assert_eq!(form_get(&parsed, "digest"), Some("ab".repeat(32).as_str()));
         assert_eq!(form_get(&parsed, "timestamp"), Some("1497009600"));
+    }
+
+    #[test]
+    fn bounded_form_parsing_rejects_amplification_and_preserves_first_value() {
+        // Reject millions of tiny `a=&` pairs immediately.
+        let flood = "a=&".repeat(100_000);
+        assert_eq!(
+            parse_urlencoded_form_keys(
+                &flood,
+                &["id", "digest"],
+                DEFAULT_MAX_FORM_PAIRS,
+                DEFAULT_MAX_FORM_DECODED_BYTES,
+            ),
+            Err(FormError::TooManyPairs {
+                max: DEFAULT_MAX_FORM_PAIRS
+            })
+        );
+        assert_eq!(
+            parse_urlencoded_form_bounded(
+                &flood,
+                DEFAULT_MAX_FORM_PAIRS,
+                DEFAULT_MAX_FORM_DECODED_BYTES,
+            ),
+            Err(FormError::TooManyPairs {
+                max: DEFAULT_MAX_FORM_PAIRS
+            })
+        );
+
+        // Reject oversized single decoded value.
+        let huge_val = format!("id={}", "x".repeat(1024));
+        assert_eq!(
+            parse_urlencoded_form_keys(&huge_val, &["id"], 16, 128),
+            Err(FormError::DecodedTooLarge { max: 128 })
+        );
+
+        // Preserves first-value semantics, percent-encoded keys, and skips unknown fields.
+        let sample = "unknown=skip&%69d=first+val&id=second&digest=abcd";
+        let pairs =
+            parse_urlencoded_form_keys(sample, &["id", "digest"], 16, 1024).expect("bounded parse");
+        assert_eq!(form_get(&pairs, "id"), Some("first val"));
+        assert_eq!(form_get(&pairs, "digest"), Some("abcd"));
+        assert_eq!(form_get(&pairs, "unknown"), None);
     }
 }

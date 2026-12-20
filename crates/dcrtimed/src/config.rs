@@ -9,6 +9,7 @@ use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
 use dcrtime_api::{DEFAULT_MAINNET_TIME_PORT, DEFAULT_TESTNET_TIME_PORT};
@@ -34,6 +35,59 @@ pub const DEFAULT_HTTPS_KEY_FILENAME: &str = "https.key";
 pub const DEFAULT_CONFIRMATIONS: i32 = 6;
 /// Default maximum digests returned by `/v2/last-digests`.
 pub const DEFAULT_MAX_DIGESTS: i32 = 20;
+/// Default maximum concurrent accepted HTTPS connections across all listeners.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+/// Default TLS handshake timeout in seconds.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+/// Default HTTP header / idle keep-alive read timeout in seconds.
+pub const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 30;
+/// Default HTTP request body read timeout in seconds.
+pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 30;
+/// Default maximum digests accepted in a single timestamp batch request.
+pub const DEFAULT_MAX_BATCH_DIGESTS: usize = 10_000;
+/// Default maximum digests accepted in a single verify batch request.
+pub const DEFAULT_MAX_VERIFY_DIGESTS: usize = 4_096;
+/// Default maximum timestamps accepted in a single verify batch request.
+pub const DEFAULT_MAX_VERIFY_TIMESTAMPS: usize = 64;
+/// Default maximum serialized JSON response body size in bytes (8 MiB).
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Listener concurrency, timeout, and request/response safety limits for
+/// `dcrtimed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLimits {
+    /// Maximum concurrent accepted HTTPS connections across all listeners.
+    pub max_connections: usize,
+    /// Maximum time allowed for a client to complete the TLS handshake.
+    pub tls_handshake_timeout: Duration,
+    /// Maximum time allowed for HTTP/1 request header reading and idle keep-alive.
+    pub header_read_timeout: Duration,
+    /// Maximum time allowed to read a full HTTP request body.
+    pub body_read_timeout: Duration,
+    /// Maximum digests accepted in a single timestamp batch request.
+    pub max_batch_digests: usize,
+    /// Maximum digests accepted in a single verify batch request.
+    pub max_verify_digests: usize,
+    /// Maximum collection timestamps accepted in a single verify batch request.
+    pub max_verify_timestamps: usize,
+    /// Maximum serialized JSON response size in bytes.
+    pub max_response_body_bytes: usize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            tls_handshake_timeout: Duration::from_secs(DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS),
+            header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
+            body_read_timeout: Duration::from_secs(DEFAULT_BODY_READ_TIMEOUT_SECS),
+            max_batch_digests: DEFAULT_MAX_BATCH_DIGESTS,
+            max_verify_digests: DEFAULT_MAX_VERIFY_DIGESTS,
+            max_verify_timestamps: DEFAULT_MAX_VERIFY_TIMESTAMPS,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        }
+    }
+}
 /// Default mainnet `dcrwallet` gRPC port.
 pub const DEFAULT_MAINNET_WALLET_PORT: &str = "9111";
 /// Default testnet3 `dcrwallet` gRPC port.
@@ -182,6 +236,8 @@ pub struct Config {
     pub max_digests: i32,
     /// Optional flush interval override in seconds (`None` = hourly `:00:10 UTC`).
     pub flush_interval_secs: Option<u64>,
+    /// Listener concurrency, timeout, and request/response safety limits.
+    pub server_limits: ServerLimits,
 }
 
 impl Config {
@@ -449,6 +505,24 @@ impl Config {
             }
         }
 
+        let mut server_limits = ServerLimits::default();
+        if let Some(mc) = merged.max_connections {
+            server_limits.max_connections = mc;
+        }
+        if let Some(secs) = merged.tls_timeout_secs {
+            server_limits.tls_handshake_timeout = Duration::from_secs(secs);
+        }
+        if let Some(secs) = merged.read_timeout_secs {
+            server_limits.header_read_timeout = Duration::from_secs(secs);
+            server_limits.body_read_timeout = Duration::from_secs(secs);
+        }
+        if let Some(n) = merged.max_verify_digests {
+            server_limits.max_verify_digests = n;
+        }
+        if let Some(n) = merged.max_verify_timestamps {
+            server_limits.max_verify_timestamps = n;
+        }
+
         Ok(LoadOutcome::Run(Box::new(Config {
             app_data_dir: final_app_data,
             config_file,
@@ -480,6 +554,7 @@ impl Config {
             enable_collections: merged.enable_collections,
             max_digests,
             flush_interval_secs: merged.flush_interval_secs,
+            server_limits,
         })))
     }
 }
@@ -700,6 +775,11 @@ struct RawOptions {
     enable_collections_set: bool,
     max_digests: Option<i32>,
     flush_interval_secs: Option<u64>,
+    max_connections: Option<usize>,
+    tls_timeout_secs: Option<u64>,
+    read_timeout_secs: Option<u64>,
+    max_verify_digests: Option<usize>,
+    max_verify_timestamps: Option<usize>,
 }
 
 impl RawOptions {
@@ -796,6 +876,21 @@ impl RawOptions {
         }
         if cli.flush_interval_secs.is_some() {
             self.flush_interval_secs = cli.flush_interval_secs;
+        }
+        if cli.max_connections.is_some() {
+            self.max_connections = cli.max_connections;
+        }
+        if cli.tls_timeout_secs.is_some() {
+            self.tls_timeout_secs = cli.tls_timeout_secs;
+        }
+        if cli.read_timeout_secs.is_some() {
+            self.read_timeout_secs = cli.read_timeout_secs;
+        }
+        if cli.max_verify_digests.is_some() {
+            self.max_verify_digests = cli.max_verify_digests;
+        }
+        if cli.max_verify_timestamps.is_some() {
+            self.max_verify_timestamps = cli.max_verify_timestamps;
         }
     }
 
@@ -895,6 +990,56 @@ impl RawOptions {
                     return Err("--flushinterval must be greater than 0".to_string());
                 }
                 self.flush_interval_secs = Some(secs);
+            }
+            "maxconns" => {
+                let s = need_val()?;
+                let n = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --maxconns '{s}'"))?;
+                if n == 0 {
+                    return Err("--maxconns must be greater than 0".to_string());
+                }
+                self.max_connections = Some(n);
+            }
+            "tlstimeout" => {
+                let s = need_val()?;
+                let secs = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --tlstimeout '{s}'"))?;
+                if secs == 0 {
+                    return Err("--tlstimeout must be greater than 0".to_string());
+                }
+                self.tls_timeout_secs = Some(secs);
+            }
+            "readtimeout" => {
+                let s = need_val()?;
+                let secs = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --readtimeout '{s}'"))?;
+                if secs == 0 {
+                    return Err("--readtimeout must be greater than 0".to_string());
+                }
+                self.read_timeout_secs = Some(secs);
+            }
+            "maxverifydigests" => {
+                let s = need_val()?;
+                let n = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --maxverifydigests '{s}'"))?;
+                if n == 0 {
+                    return Err("--maxverifydigests must be greater than 0".to_string());
+                }
+                self.max_verify_digests = Some(n);
+            }
+            "maxverifytimestamps" => {
+                let s = need_val()?;
+                let n = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --maxverifytimestamps '{s}'"))?;
+                if n == 0 {
+                    return Err("--maxverifytimestamps must be greater than 0".to_string());
+                }
+                self.max_verify_timestamps = Some(n);
             }
             // Upstream Go profiling flags accepted for config-file compatibility.
             "profile" | "cpuprofile" | "memprofile" => {
@@ -1043,6 +1188,11 @@ Daemon Options:
       --enablecollections    Allow querying timestamp collections and /v2/last-digests
       --maxdigests=NUM       Max digests returned by /v2/last-digests (default: 20)
       --flushinterval=SECS   Override hourly flush cadence (for testing)
+      --maxconns=NUM         Max concurrent HTTPS connections (default: 512)
+      --tlstimeout=SECS      TLS handshake timeout in seconds (default: 10)
+      --readtimeout=SECS     HTTP header/body/idle read timeout in seconds (default: 30)
+      --maxverifydigests=NUM Max digests per verify batch request (default: 4096)
+      --maxverifytimestamps=NUM Max timestamps per verify batch request (default: 64)
   -h, --help                 Show this help message
 "
     .to_string()
@@ -1095,6 +1245,16 @@ mod tests {
             "--confirmations",
             "2",
             "--enablecollections",
+            "--maxconns",
+            "128",
+            "--tlstimeout",
+            "5",
+            "--readtimeout",
+            "15",
+            "--maxverifydigests",
+            "256",
+            "--maxverifytimestamps",
+            "16",
         ]
         .into_iter()
         .map(ToString::to_string)
@@ -1109,6 +1269,18 @@ mod tests {
         assert_eq!(cfg.wallet_host.as_deref(), Some("127.0.0.1:19111"));
         assert_eq!(cfg.api_tokens, vec!["from-ini"]);
         assert!(cfg.data_dir.ends_with("testnet3"));
+        assert_eq!(cfg.server_limits.max_connections, 128);
+        assert_eq!(
+            cfg.server_limits.tls_handshake_timeout,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            cfg.server_limits.header_read_timeout,
+            Duration::from_secs(15)
+        );
+        assert_eq!(cfg.server_limits.body_read_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.server_limits.max_verify_digests, 256);
+        assert_eq!(cfg.server_limits.max_verify_timestamps, 16);
     }
 
     #[test]

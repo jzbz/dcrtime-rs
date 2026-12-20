@@ -175,6 +175,12 @@ impl<'de> Deserialize<'de> for FlexibleDigest {
     }
 }
 
+/// Maximum flag byte length possible for a valid branch up to
+/// [`MAX_MERKLE_LEAVES`] leaves (`ceil((2 * MAX_MERKLE_LEAVES - 1) / 8)`).
+const MAX_FLAG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum base64 length encoding [`MAX_FLAG_BYTES`] bytes.
+const MAX_FLAG_BASE64_LEN: usize = MAX_FLAG_BYTES.div_ceil(3).saturating_mul(4);
+
 struct FlexibleFlags(Vec<u8>);
 
 impl<'de> Deserialize<'de> for FlexibleFlags {
@@ -200,15 +206,24 @@ impl<'de> Deserialize<'de> for FlexibleFlags {
                 if value.is_empty() {
                     return Ok(FlexibleFlags(Vec::new()));
                 }
-                BASE64_STD
+                if value.len() > MAX_FLAG_BASE64_LEN {
+                    return Err(E::custom("flags exceed maximum allowed length"));
+                }
+                let decoded = BASE64_STD
                     .decode(value)
-                    .map(FlexibleFlags)
-                    .map_err(|err| E::custom(format!("invalid base64 flags: {err}")))
+                    .map_err(|err| E::custom(format!("invalid base64 flags: {err}")))?;
+                if decoded.len() > MAX_FLAG_BYTES {
+                    return Err(E::custom("flags exceed maximum allowed length"));
+                }
+                Ok(FlexibleFlags(decoded))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut out = Vec::new();
                 while let Some(b) = seq.next_element::<u8>()? {
+                    if out.len() >= MAX_FLAG_BYTES {
+                        return Err(de::Error::custom("flags exceed maximum allowed length"));
+                    }
                     out.push(b);
                 }
                 Ok(FlexibleFlags(out))
@@ -312,6 +327,175 @@ fn tree_height(num_leaves: u32) -> u32 {
         height = height.saturating_add(1);
     }
     height
+}
+
+fn max_tree_nodes(num_leaves: u32) -> usize {
+    let height = tree_height(num_leaves);
+    let mut total = 0usize;
+    for h in 0..=height {
+        let w = usize::try_from(calc_tree_width(num_leaves, h)).unwrap_or(usize::MAX);
+        total = total.saturating_add(w);
+    }
+    total
+}
+
+/// Precomputed sorted SHA-256 binary Merkle tree supporting `O(log n)`
+/// authentication-path extraction across many target digests without
+/// re-sorting or re-hashing the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MerkleTree {
+    num_leaves: u32,
+    levels: Vec<Vec<Digest>>,
+}
+
+impl MerkleTree {
+    /// Builds a [`MerkleTree`] from arbitrarily ordered `leaves`.
+    ///
+    /// Returns `None` when `leaves` is empty or exceeds `u32::MAX` entries.
+    #[must_use]
+    pub fn from_leaves(leaves: &[Digest]) -> Option<Self> {
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut sorted = leaves.to_vec();
+        sorted.sort_unstable();
+        Self::from_sorted_vec(sorted)
+    }
+
+    /// Builds a [`MerkleTree`] from `leaves` that are expected to already be
+    /// sorted lexicographically (such as stored `FlushRecord.hashes`), falling
+    /// back to sorting a copy if out of order.
+    ///
+    /// Returns `None` when `leaves` is empty or exceeds `u32::MAX` entries.
+    #[must_use]
+    pub fn from_sorted_leaves(leaves: &[Digest]) -> Option<Self> {
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut sorted = leaves.to_vec();
+        if !sorted.windows(2).all(|w| w[0] <= w[1]) {
+            sorted.sort_unstable();
+        }
+        Self::from_sorted_vec(sorted)
+    }
+
+    fn from_sorted_vec(sorted: Vec<Digest>) -> Option<Self> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let num_leaves = u32::try_from(sorted.len()).ok()?;
+        let height = usize::try_from(tree_height(num_leaves)).ok()?;
+        let mut levels = Vec::with_capacity(height.saturating_add(1));
+        levels.push(sorted);
+
+        while let Some(prev) = levels.last() {
+            if prev.len() <= 1 {
+                break;
+            }
+            let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+            let mut i = 0usize;
+            while i < prev.len() {
+                let left = &prev[i];
+                let right = prev.get(i.saturating_add(1)).unwrap_or(left);
+                next.push(sha256_pair(left, right));
+                i = i.saturating_add(2);
+            }
+            levels.push(next);
+        }
+
+        Some(Self { num_leaves, levels })
+    }
+
+    /// Returns the number of leaves in this tree.
+    #[must_use]
+    pub const fn num_leaves(&self) -> u32 {
+        self.num_leaves
+    }
+
+    /// Returns the sorted leaf slice.
+    #[must_use]
+    pub fn sorted_leaves(&self) -> &[Digest] {
+        &self.levels[0]
+    }
+
+    /// Returns the SHA-256 Merkle root of this tree.
+    #[must_use]
+    pub fn root(&self) -> Digest {
+        self.levels
+            .last()
+            .and_then(|top| top.first())
+            .copied()
+            .unwrap_or([0u8; DIGEST_SIZE])
+    }
+
+    /// Extracts a Merkle authentication [`Branch`] for `target` in `O(log n)`
+    /// time using the precomputed tree levels.
+    ///
+    /// Output is byte-identical to [`auth_path`] on the same leaf set.
+    #[must_use]
+    pub fn auth_path(&self, target: &Digest) -> Branch {
+        let leaves = &self.levels[0];
+        let match_start = u64::try_from(leaves.partition_point(|h| h < target)).unwrap_or(u64::MAX);
+        let match_end = u64::try_from(leaves.partition_point(|h| h <= target)).unwrap_or(u64::MAX);
+
+        let top_height = self.levels.len().saturating_sub(1);
+        let mut bits = Vec::with_capacity(top_height.saturating_mul(2).saturating_add(1));
+        let mut hashes = Vec::with_capacity(top_height.saturating_add(1));
+        self.traverse_and_build(
+            top_height,
+            0,
+            match_start,
+            match_end,
+            &mut bits,
+            &mut hashes,
+        );
+
+        let flag_len = bits.len().div_ceil(8);
+        let mut flags = vec![0u8; flag_len];
+        for (i, &bit) in bits.iter().enumerate() {
+            flags[i / 8] |= bit << (i % 8);
+        }
+
+        Branch {
+            num_leaves: self.num_leaves,
+            hashes,
+            flags,
+        }
+    }
+
+    fn traverse_and_build(
+        &self,
+        height: usize,
+        pos: usize,
+        match_start: u64,
+        match_end: u64,
+        bits: &mut Vec<u8>,
+        hashes: &mut Vec<Digest>,
+    ) {
+        let shift = u32::try_from(height).unwrap_or(63);
+        let pos_u64 = u64::try_from(pos).unwrap_or(u64::MAX);
+        let start = pos_u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let end = pos_u64
+            .saturating_add(1)
+            .checked_shl(shift)
+            .unwrap_or(u64::MAX);
+        let is_parent = u8::from(match_start < match_end && start < match_end && match_start < end);
+        bits.push(is_parent);
+
+        if height == 0 || is_parent == 0 {
+            hashes.push(self.levels[height][pos]);
+            return;
+        }
+
+        let child_h = height.saturating_sub(1);
+        let left_pos = pos.saturating_mul(2);
+        self.traverse_and_build(child_h, left_pos, match_start, match_end, bits, hashes);
+
+        let right_pos = left_pos.saturating_add(1);
+        if right_pos < self.levels[child_h].len() {
+            self.traverse_and_build(child_h, right_pos, match_start, match_end, bits, hashes);
+        }
+    }
 }
 
 /// Builds a sorted SHA-256 binary Merkle tree stored as a linear array.
@@ -457,7 +641,7 @@ pub fn auth_path(leaves: &[Digest], target: &Digest) -> Option<Branch> {
 
 struct BranchVerifier<'a> {
     num_leaves: u32,
-    bits: Vec<u8>,
+    flags: &'a [u8],
     in_hashes: &'a [Digest],
     bits_used: usize,
     hash_used: usize,
@@ -466,10 +650,11 @@ struct BranchVerifier<'a> {
 
 impl BranchVerifier<'_> {
     fn extract(&mut self, height: u32, pos: u32) -> Result<Digest, MerkleError> {
-        let &parent_of_match = self
-            .bits
-            .get(self.bits_used)
+        let byte = *self
+            .flags
+            .get(self.bits_used / 8)
             .ok_or(MerkleError::TruncatedFlags)?;
+        let parent_of_match = (byte >> (self.bits_used % 8)) & 0x01;
         self.bits_used = self.bits_used.saturating_add(1);
 
         if height == 0 || parent_of_match == 0 {
@@ -516,17 +701,14 @@ pub fn verify_auth_path(branch: &Branch) -> Result<VerifiedBranch, MerkleError> 
     if branch.num_leaves > MAX_MERKLE_LEAVES {
         return Err(MerkleError::TooManyLeaves(branch.num_leaves));
     }
-
-    let mut bits = Vec::with_capacity(branch.flags.len().saturating_mul(8));
-    for &byte in &branch.flags {
-        for shift in 0..8u8 {
-            bits.push((byte >> shift) & 0x01);
-        }
+    let max_flag_bytes = max_tree_nodes(branch.num_leaves).div_ceil(8);
+    if branch.flags.len() > max_flag_bytes {
+        return Err(MerkleError::UnconsumedFlags);
     }
 
     let mut verifier = BranchVerifier {
         num_leaves: branch.num_leaves,
-        bits,
+        flags: &branch.flags,
         in_hashes: &branch.hashes,
         bits_used: 0,
         hash_used: 0,
@@ -540,11 +722,12 @@ pub fn verify_auth_path(branch: &Branch) -> Result<VerifiedBranch, MerkleError> 
     if branch.flags.len() != expected_flag_bytes {
         return Err(MerkleError::UnconsumedFlags);
     }
-    if verifier.bits[verifier.bits_used..]
-        .iter()
-        .any(|&bit| bit != 0)
-    {
-        return Err(MerkleError::UnconsumedFlags);
+    let rem_bits = verifier.bits_used % 8;
+    if rem_bits != 0 {
+        let last_byte = branch.flags[expected_flag_bytes.saturating_sub(1)];
+        if (last_byte >> rem_bits) != 0 {
+            return Err(MerkleError::UnconsumedFlags);
+        }
     }
     if verifier.hash_used != branch.hashes.len() {
         return Err(MerkleError::UnconsumedHashes);
@@ -783,6 +966,62 @@ mod tests {
             verify_auth_path(&huge),
             Err(MerkleError::TooManyLeaves(MAX_MERKLE_LEAVES + 1))
         );
+
+        // 8. Oversized flags vector rejected immediately before any expansion
+        let bloated_flags = Branch {
+            num_leaves: 1,
+            hashes: vec![a],
+            flags: vec![0u8; 1024 * 1024],
+        };
+        assert_eq!(
+            verify_auth_path(&bloated_flags),
+            Err(MerkleError::UnconsumedFlags)
+        );
+    }
+
+    #[test]
+    fn merkle_tree_auth_path_matches_legacy_for_all_sizes_and_edge_cases() {
+        for count in 1..=128usize {
+            let mut hashes = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut h = [0u8; 32];
+                h[0] = (count - i) as u8; // unsorted descending input
+                h[1] = (i % 7) as u8;
+                hashes.push(h);
+            }
+            let mt = MerkleTree::from_leaves(&hashes).expect("tree");
+            assert_eq!(mt.root(), root(&hashes).expect("root"));
+            let mt_presorted =
+                MerkleTree::from_sorted_leaves(mt.sorted_leaves()).expect("presorted");
+            assert_eq!(mt, mt_presorted);
+            // Unsorted input to from_sorted_leaves must still produce the identical tree.
+            let mt_fallback = MerkleTree::from_sorted_leaves(&hashes).expect("fallback");
+            assert_eq!(mt, mt_fallback);
+
+            for leaf in &hashes {
+                let expected = auth_path(&hashes, leaf).expect("legacy");
+                let actual = mt.auth_path(leaf);
+                assert_eq!(actual, expected, "count={count}");
+            }
+            let missing = [0xFFu8; 32];
+            assert_eq!(
+                mt.auth_path(&missing),
+                auth_path(&hashes, &missing).expect("missing")
+            );
+        }
+
+        // Duplicate leaf handling parity
+        let a = sha256_bytes(b"dup-a");
+        let b = sha256_bytes(b"dup-b");
+        let c = sha256_bytes(b"dup-c");
+        let leaves = vec![c, a, b, a];
+        let mt = MerkleTree::from_leaves(&leaves).expect("dup tree");
+        for target in [a, b, c, sha256_bytes(b"absent")] {
+            assert_eq!(
+                mt.auth_path(&target),
+                auth_path(&leaves, &target).expect("dup")
+            );
+        }
     }
 
     #[test]

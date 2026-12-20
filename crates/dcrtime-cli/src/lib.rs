@@ -184,6 +184,23 @@ pub fn run_dcrtime(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
 }
 
+fn write_debug_request(
+    opts: &DcrtimeArgs,
+    method: &str,
+    display_url: &str,
+    payload: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    if !opts.debug {
+        return Ok(());
+    }
+    writeln!(out, "[debug] {method} {display_url}").map_err(|e| e.to_string())?;
+    if let Some(body) = payload {
+        writeln!(out, "[debug] {body}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn cmd_balance(
     client: &SyncHttpClient,
     base_url: &str,
@@ -206,6 +223,13 @@ fn cmd_balance(
     let query = v2::encode_urlencoded_form(&[("apitoken", token)]);
     let url = format!("{base_url}{route}?{query}");
     // Intentionally never log `url` or `token` to stdout or stderr (Bug #10 fix).
+    write_debug_request(
+        opts,
+        "GET",
+        &format!("{base_url}{route}?apitoken=<redacted>"),
+        None,
+        out,
+    )?;
     let resp = client.get(&url)?;
     ensure_http_ok(&resp)?;
     if opts.json {
@@ -250,6 +274,7 @@ fn cmd_last_anchor(
         v2::LAST_ANCHOR_ROUTE
     };
     let url = format!("{base_url}{route}");
+    write_debug_request(opts, "GET", &url, None, out)?;
     let resp = client.get(&url)?;
     ensure_http_ok(&resp)?;
     if opts.json {
@@ -289,6 +314,7 @@ fn cmd_last_digests(
     })
     .map_err(|e| e.to_string())?;
     let url = format!("{base_url}{}", v2::LAST_DIGESTS_ROUTE);
+    write_debug_request(opts, "POST", &url, std::str::from_utf8(&payload).ok(), out)?;
     let resp = client.post_json(&url, &payload)?;
     ensure_http_ok(&resp)?;
     if opts.json {
@@ -332,6 +358,7 @@ fn cmd_timestamp(
         };
         let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         let url = format!("{base_url}{}", v1::TIMESTAMP_ROUTE);
+        write_debug_request(opts, "POST", &url, std::str::from_utf8(&body).ok(), out)?;
         let resp = client.post_json(&url, &body)?;
         ensure_http_ok(&resp)?;
         if opts.json {
@@ -359,6 +386,7 @@ fn cmd_timestamp(
         let (digest, label) = &items[0];
         let form = v2::encode_urlencoded_form(&[("id", CLIENT_ID), ("digest", digest)]);
         let url = format!("{base_url}{}", v2::TIMESTAMP_ROUTE);
+        write_debug_request(opts, "POST", &url, Some(&form), out)?;
         let resp = client.post_form(&url, form.as_bytes())?;
         ensure_http_ok(&resp)?;
         if opts.json {
@@ -383,6 +411,7 @@ fn cmd_timestamp(
     };
     let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     let url = format!("{base_url}{}", v2::TIMESTAMP_BATCH_ROUTE);
+    write_debug_request(opts, "POST", &url, std::str::from_utf8(&body).ok(), out)?;
     let resp = client.post_json(&url, &body)?;
     ensure_http_ok(&resp)?;
     if opts.json {
@@ -457,6 +486,7 @@ fn cmd_verify(
         };
         let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         let url = format!("{base_url}{}", v1::VERIFY_ROUTE);
+        write_debug_request(opts, "POST", &url, std::str::from_utf8(&body).ok(), out)?;
         let resp = client.post_json(&url, &body)?;
         ensure_http_ok(&resp)?;
         let reply: v1::VerifyReply =
@@ -506,6 +536,7 @@ fn cmd_verify(
             v2::encode_urlencoded_form(&[("id", CLIENT_ID), ("timestamp", &ts_str)])
         };
         let url = format!("{base_url}{}", v2::VERIFY_ROUTE);
+        write_debug_request(opts, "POST", &url, Some(&form), out)?;
         let resp = client.post_form(&url, form.as_bytes())?;
         ensure_http_ok(&resp)?;
         let reply: v2::VerifyReply =
@@ -551,6 +582,7 @@ fn cmd_verify(
     };
     let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     let url = format!("{base_url}{}", v2::VERIFY_BATCH_ROUTE);
+    write_debug_request(opts, "POST", &url, std::str::from_utf8(&body).ok(), out)?;
     let resp = client.post_json(&url, &body)?;
     ensure_http_ok(&resp)?;
     let reply: v2::VerifyBatchReply =
@@ -747,7 +779,7 @@ pub fn run_dcrtime_checker(args: &[String], out: &mut dyn Write) -> Result<(), S
 
     let proof_bytes =
         fs::read(&proof_file).map_err(|err| format!("read proof {proof_file}: {err}"))?;
-    let candidates = extract_proof_candidates(&proof_bytes)?;
+    let candidates = extract_proof_candidates(&proof_bytes, api_version)?;
     let matched = candidates
         .into_iter()
         .find(|c| c.digest.eq_ignore_ascii_case(&computed_hex))
@@ -812,27 +844,16 @@ struct ProofEntry {
     merkle_path: Branch,
 }
 
-fn extract_proof_candidates(raw: &[u8]) -> Result<Vec<ProofEntry>, String> {
+fn extract_proof_candidates(raw: &[u8], api_version: u32) -> Result<Vec<ProofEntry>, String> {
     let val: serde_json::Value =
         serde_json::from_slice(raw).map_err(|err| format!("parse proof JSON: {err}"))?;
     let mut out = Vec::new();
 
-    // 1. Batch reply (v2::VerifyBatchReply or v1::VerifyReply — both have `"digests": [...]`)
-    if val.get("digests").is_some_and(serde_json::Value::is_array) {
-        if let Ok(batch) = serde_json::from_value::<v2::VerifyBatchReply>(val.clone()) {
-            for vd in batch.digests {
-                out.push(ProofEntry {
-                    digest: vd.digest,
-                    transaction: vd.chain_information.transaction,
-                    merkle_root: vd.chain_information.merkle_root,
-                    merkle_path: vd.chain_information.merkle_path,
-                });
-            }
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-        if let Ok(v1_rep) = serde_json::from_value::<v1::VerifyReply>(val.clone()) {
+    if api_version == 1 {
+        // API v1 strictly uses v1::VerifyReply (`{"id": "...", "digests": [...]}`).
+        if val.get("digests").is_some_and(serde_json::Value::is_array)
+            && let Ok(v1_rep) = serde_json::from_value::<v1::VerifyReply>(val)
+        {
             for vd in v1_rep.digests {
                 out.push(ProofEntry {
                     digest: vd.digest,
@@ -845,9 +866,27 @@ fn extract_proof_candidates(raw: &[u8]) -> Result<Vec<ProofEntry>, String> {
                 return Ok(out);
             }
         }
+        return Err("unrecognized API v1 proof JSON format".to_string());
     }
 
-    // 2. Single v2::VerifyReply (`{"id": "...", "digest": {...}, "timestamp": {...}}`)
+    // API v2 supports batch VerifyBatchReply, single VerifyReply, and standalone VerifyDigest.
+    if val.get("digests").is_some_and(serde_json::Value::is_array)
+        && let Ok(batch) = serde_json::from_value::<v2::VerifyBatchReply>(val.clone())
+    {
+        for vd in batch.digests {
+            out.push(ProofEntry {
+                digest: vd.digest,
+                transaction: vd.chain_information.transaction,
+                merkle_root: vd.chain_information.merkle_root,
+                merkle_path: vd.chain_information.merkle_path,
+            });
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // Single v2::VerifyReply (`{"id": "...", "digest": {...}, "timestamp": {...}}`)
     if val.get("digest").is_some_and(serde_json::Value::is_object)
         && let Ok(single) = serde_json::from_value::<v2::VerifyReply>(val.clone())
         && !single.digest.digest.is_empty()
@@ -861,7 +900,7 @@ fn extract_proof_candidates(raw: &[u8]) -> Result<Vec<ProofEntry>, String> {
         return Ok(out);
     }
 
-    // 3. Standalone v2::VerifyDigest (`{"digest": "<hex>", "chaininformation": {...}}`)
+    // Standalone v2::VerifyDigest (`{"digest": "<hex>", "chaininformation": {...}}`)
     if val.get("digest").is_some_and(serde_json::Value::is_string)
         && let Ok(vd) = serde_json::from_value::<v2::VerifyDigest>(val)
         && !vd.digest.is_empty()
@@ -875,7 +914,7 @@ fn extract_proof_candidates(raw: &[u8]) -> Result<Vec<ProofEntry>, String> {
         return Ok(out);
     }
 
-    Err("unrecognized proof JSON format".to_string())
+    Err("unrecognized API v2 proof JSON format".to_string())
 }
 
 fn verify_hex_merkle_proof(
@@ -1106,7 +1145,7 @@ Options:
   -cert=PATH              Custom CA / server TLS certificate PEM
   -skipverify             Skip TLS certificate verification
   -C, --configfile=PATH   Path to dcrtime.conf
-  -debug                  Enable debug output
+  -debug                  Print outgoing request URL and payload (redacting API token)
   -V, --version           Display version and exit
   --help                  Show this help message
 "
@@ -1123,7 +1162,7 @@ Options:
   -h, --host=HOST_OR_URL  dcrdata host or /api/tx/ base URL (default: explorer.dcrdata.org)
   -testnet                Default to testnet.dcrdata.org
   -v, --verbose           Print step-by-step verification status
-  -api=VERSION            API version hint (1 or 2, default: 2)
+  -api=VERSION            Proof JSON API version (1 or 2, default: 2)
   -cert=PATH              Custom CA PEM for HTTPS dcrdata verification
   -offline                Skip remote dcrdata blockchain anchor verification
   -V, --version           Display version and exit

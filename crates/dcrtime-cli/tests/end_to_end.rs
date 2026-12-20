@@ -16,6 +16,7 @@ use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use dcroxide_chaincfg::simnet_params;
@@ -27,7 +28,7 @@ use dcroxide_wire::{
 use dcrtime_api::{encode_hex_lower, extract_null_data_merkle_root_v0, v1, v2};
 use dcrtime_cli::{run_dcrtime, run_dcrtime_checker};
 use dcrtime_net::cert::gen_cert_pair_pem;
-use dcrtimed::config::{Config, Network};
+use dcrtimed::config::{Config, Network, ServerLimits};
 use dcrtimed::logging::Logger;
 use dcrtimed::server::DcrtimedServer;
 use dcrtimed::subcommands::{run_dumpdb, run_fsck, run_initwallet, run_timestamp, run_unflush};
@@ -262,6 +263,7 @@ fn daemon_config(
         enable_collections: true,
         max_digests: 20,
         flush_interval_secs: None,
+        server_limits: ServerLimits::default(),
     }
 }
 
@@ -418,6 +420,7 @@ fn e2e_cli_proxy_store_grpc_wallet_and_checker() {
                 max_digests: 20,
                 wallet: Some(anchor_wallet as Arc<dyn AnchorWallet>),
                 clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                tx_lookup_cache_ttl: Duration::ZERO,
                 ..RedbBackendConfig::default()
             },
         )
@@ -641,6 +644,77 @@ fn e2e_cli_proxy_store_grpc_wallet_and_checker() {
         .expect("dcrtime_checker v1 proof pass");
         let chk_v1_text = String::from_utf8(chk_v1).unwrap();
         assert!(chk_v1_text.contains("Anchor OK"), "{chk_v1_text}");
+
+        // dcrtime_checker -api 1 must reject a v2-only single-digest proof object,
+        // while -api 2 accepts it.
+        let mut out_v2_single = Vec::new();
+        run_dcrtime(
+            &s(&[
+                "-h", &host_str, "-p", &port_str, "-cert", &cert_str, "-api", "2", "-v", "-json",
+                &f1_s,
+            ]),
+            &mut out_v2_single,
+        )
+        .expect("v2 single anchored verify");
+        let proof_v2_single = tmp.path().join("proof_v2_single.json");
+        fs::write(&proof_v2_single, &out_v2_single).unwrap();
+        let proof_v2_single_s = proof_v2_single.to_str().unwrap().to_string();
+        let mut chk_single = Vec::new();
+        assert!(
+            run_dcrtime_checker(
+                &s(&[
+                    "-f",
+                    &f1_s,
+                    "-p",
+                    &proof_v2_single_s,
+                    "-api",
+                    "1",
+                    "-offline",
+                ]),
+                &mut chk_single,
+            )
+            .is_err(),
+            "-api 1 must reject v2-only single-digest proof shape"
+        );
+        run_dcrtime_checker(
+            &s(&[
+                "-f",
+                &f1_s,
+                "-p",
+                &proof_v2_single_s,
+                "-api",
+                "2",
+                "-offline",
+            ]),
+            &mut chk_single,
+        )
+        .expect("-api 2 must accept v2 single-digest proof");
+
+        // dcrtime -debug prints outgoing request URL/payload while redacting apitoken.
+        let mut dbg_out = Vec::new();
+        run_dcrtime(
+            &s(&[
+                "-h",
+                &host_str,
+                "-p",
+                &port_str,
+                "-cert",
+                &cert_str,
+                "-debug",
+                "-balance",
+                "-apitoken",
+                "secret-e2e-token",
+            ]),
+            &mut dbg_out,
+        )
+        .expect("debug balance");
+        let dbg_text = String::from_utf8(dbg_out).unwrap();
+        assert!(dbg_text.contains("[debug] GET"), "{dbg_text}");
+        assert!(dbg_text.contains("apitoken=<redacted>"), "{dbg_text}");
+        assert!(
+            !dbg_text.contains("secret-e2e-token"),
+            "debug balance must never print secret token: {dbg_text}"
+        );
 
         // Tampered file must FAIL dcrtime_checker
         let mut dummy = Vec::new();

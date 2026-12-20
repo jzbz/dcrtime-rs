@@ -6,9 +6,10 @@
 //! Pure-Rust HTTPS daemon supporting both Store mode (local `redb` database +
 //! external gRPC or embedded `dcr-purse` wallet) and public Proxy mode.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -28,22 +29,25 @@ use dcrtimed_store::{
 use dcrtimed_wallet::embedded::{EmbeddedPurseWallet, EmbeddedSyncMode, EmbeddedWalletConfig};
 use dcrtimed_wallet::grpc::{GrpcAnchorWallet, GrpcWalletConfig};
 use dcrtimed_wallet::{AnchorWallet, DEFAULT_WALLET_MIN_CONF};
-use http::header::{self, HeaderValue};
+use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::Config;
-use crate::logging::{Logger, Subsystem};
+use crate::config::{Config, ServerLimits};
+use crate::logging::{Level, Logger, Subsystem};
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_API_TOKEN_BYTES: usize = 4096;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const GRACEFUL_CONN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum ServerMode {
     Store {
@@ -59,6 +63,7 @@ enum ServerMode {
 struct AppState {
     api_versions: Vec<u32>,
     mode: ServerMode,
+    limits: ServerLimits,
     logger: Arc<Logger>,
 }
 
@@ -166,23 +171,43 @@ impl DcrtimedServer {
             listeners.push(listener);
         }
 
+        let max_conns = cfg.server_limits.max_connections.max(1);
         let state = Arc::new(AppState {
             api_versions: cfg.api_versions.clone(),
             mode,
+            limits: cfg.server_limits.clone(),
             logger: Arc::clone(&logger),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn_semaphore = Arc::new(Semaphore::new(max_conns));
         let mut tasks = Vec::new();
 
         for listener in listeners {
             let acc = acceptor.clone();
             let st = Arc::clone(&state);
+            let sem = Arc::clone(&conn_semaphore);
             let mut rx = shutdown_rx.clone();
             let handle = tokio::spawn(async move {
                 loop {
+                    let permit = tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        acquired = Arc::clone(&sem).acquire_owned() => {
+                            match acquired {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        }
+                    };
+
                     tokio::select! {
                         changed = rx.changed() => {
+                            drop(permit);
                             if changed.is_err() || *rx.borrow() {
                                 break;
                             }
@@ -193,14 +218,39 @@ impl DcrtimedServer {
                                     let _ = stream.set_nodelay(true);
                                     let acc_conn = acc.clone();
                                     let st_conn = Arc::clone(&st);
+                                    let mut conn_rx = rx.clone();
                                     tokio::spawn(async move {
-                                        let tls_stream = match acc_conn.accept(stream).await {
-                                            Ok(s) => s,
-                                            Err(err) => {
-                                                st_conn.logger.debug(
-                                                    Subsystem::Dcrt,
-                                                    &format!("TLS accept from {peer_addr}: {err}"),
-                                                );
+                                        let _permit = permit;
+                                        let tls_res = tokio::select! {
+                                            changed = conn_rx.changed() => {
+                                                if changed.is_err() || *conn_rx.borrow() {
+                                                    return;
+                                                }
+                                                return;
+                                            }
+                                            res = tokio::time::timeout(
+                                                st_conn.limits.tls_handshake_timeout,
+                                                acc_conn.accept(stream),
+                                            ) => res,
+                                        };
+                                        let tls_stream = match tls_res {
+                                            Ok(Ok(s)) => s,
+                                            Ok(Err(err)) => {
+                                                if st_conn.logger.is_enabled(Subsystem::Dcrt, Level::Debug) {
+                                                    st_conn.logger.debug(
+                                                        Subsystem::Dcrt,
+                                                        &format!("TLS accept from {peer_addr}: {err}"),
+                                                    );
+                                                }
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                if st_conn.logger.is_enabled(Subsystem::Dcrt, Level::Debug) {
+                                                    st_conn.logger.debug(
+                                                        Subsystem::Dcrt,
+                                                        &format!("TLS handshake timeout from {peer_addr}"),
+                                                    );
+                                                }
                                                 return;
                                             }
                                         };
@@ -213,20 +263,58 @@ impl DcrtimedServer {
                                                 Ok::<_, Infallible>(resp)
                                             }
                                         });
-                                        let builder = AutoServerBuilder::new(TokioExecutor::new());
-                                        if let Err(err) = builder.serve_connection(io, svc).await {
-                                            st_conn.logger.debug(
-                                                Subsystem::Dcrt,
-                                                &format!("HTTP connection error from {peer_addr}: {err}"),
-                                            );
+                                        let mut builder = AutoServerBuilder::new(TokioExecutor::new());
+                                        builder
+                                            .http1()
+                                            .timer(TokioTimer::new())
+                                            .header_read_timeout(Some(st_conn.limits.header_read_timeout));
+                                        builder
+                                            .http2()
+                                            .timer(TokioTimer::new())
+                                            .max_concurrent_streams(64)
+                                            .keep_alive_interval(Some(st_conn.limits.header_read_timeout))
+                                            .keep_alive_timeout(st_conn.limits.tls_handshake_timeout);
+
+                                        let conn = builder.serve_connection(io, svc);
+                                        tokio::pin!(conn);
+                                        tokio::select! {
+                                            res = conn.as_mut() => {
+                                                if let Err(err) = res
+                                                    && st_conn.logger.is_enabled(Subsystem::Dcrt, Level::Debug)
+                                                {
+                                                    st_conn.logger.debug(
+                                                        Subsystem::Dcrt,
+                                                        &format!("HTTP connection error from {peer_addr}: {err}"),
+                                                    );
+                                                }
+                                            }
+                                            _ = conn_rx.changed() => {
+                                                if *conn_rx.borrow() {
+                                                    conn.as_mut().graceful_shutdown();
+                                                    let _ = tokio::time::timeout(
+                                                        GRACEFUL_CONN_DRAIN_TIMEOUT,
+                                                        conn,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
                                         }
                                     });
                                 }
                                 Err(err) => {
+                                    drop(permit);
                                     st.logger.warn(
                                         Subsystem::Dcrt,
                                         &format!("TCP accept error: {err}"),
                                     );
+                                    tokio::select! {
+                                        changed = rx.changed() => {
+                                            if changed.is_err() || *rx.borrow() {
+                                                break;
+                                            }
+                                        }
+                                        () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                                    }
                                 }
                             }
                         }
@@ -457,9 +545,10 @@ async fn handle_request(
     peer_addr: SocketAddr,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
 
     // CORS preflight
     if method == Method::OPTIONS {
@@ -471,43 +560,46 @@ async fn handle_request(
         );
     }
 
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let xff = req
-        .headers()
-        .get("X-Forwarded-For")
-        .and_then(|v| v.to_str().ok())
-        .map(|existing| format!("{existing}, {}", peer_addr.ip()))
-        .unwrap_or_else(|| peer_addr.ip().to_string());
-
-    let body_bytes = match Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES)
-        .collect()
-        .await
+    let body_bytes = match tokio::time::timeout(
+        state.limits.body_read_timeout,
+        Limited::new(body, MAX_REQUEST_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(collected) => collected.to_bytes().to_vec(),
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) => {
+            if err.is::<LengthLimitError>() {
+                return add_cors(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                ));
+            }
+            return add_cors(json_error(
+                StatusCode::BAD_REQUEST,
+                "failed to read request body",
+            ));
+        }
         Err(_) => {
             return add_cors(json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body too large",
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
             ));
         }
     };
 
-    state
-        .logger
-        .debug(Subsystem::Dcrt, &format!("{peer_addr} {method} {path}"));
+    if state.logger.is_enabled(Subsystem::Dcrt, Level::Debug) {
+        state
+            .logger
+            .debug(Subsystem::Dcrt, &format!("{peer_addr} {method} {path}"));
+    }
 
     let resp = route_request(
         &state,
+        peer_addr,
         method,
-        &path,
-        &query,
-        &content_type,
-        &xff,
+        path,
+        query,
+        &parts.headers,
         body_bytes,
     )
     .await;
@@ -517,12 +609,12 @@ async fn handle_request(
 
 async fn route_request(
     state: &Arc<AppState>,
+    peer_addr: SocketAddr,
     method: Method,
     path: &str,
     query: &str,
-    content_type: &str,
-    xff: &str,
-    body: Vec<u8>,
+    headers: &HeaderMap,
+    body: Bytes,
 ) -> Response<Full<Bytes>> {
     // Version discovery endpoint (GET /version)
     if path == v2::VERSION_ROUTE {
@@ -554,6 +646,15 @@ async fn route_request(
 
     match &state.mode {
         ServerMode::Proxy { store_host, client } => {
+            let content_type = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let xff = headers
+                .get("X-Forwarded-For")
+                .and_then(|v| v.to_str().ok())
+                .map(|existing| format!("{existing}, {}", peer_addr.ip()))
+                .unwrap_or_else(|| peer_addr.ip().to_string());
             handle_proxy_request(
                 store_host,
                 client,
@@ -561,7 +662,7 @@ async fn route_request(
                 path,
                 query,
                 content_type,
-                xff,
+                &xff,
                 body,
             )
             .await
@@ -569,7 +670,18 @@ async fn route_request(
         ServerMode::Store {
             backend,
             api_tokens,
-        } => handle_store_request(Arc::clone(backend), api_tokens, method, path, query, body).await,
+        } => {
+            handle_store_request(
+                Arc::clone(backend),
+                api_tokens,
+                &state.limits,
+                method,
+                path,
+                query,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -582,7 +694,7 @@ async fn handle_proxy_request(
     query: &str,
     content_type: &str,
     xff: &str,
-    body: Vec<u8>,
+    body: Bytes,
 ) -> Response<Full<Bytes>> {
     let base = format!("https://{store_host}");
 
@@ -615,7 +727,10 @@ async fn handle_proxy_request(
         }
         // API v2 single-digest form endpoints (Bug #2 fix: preserve method + URL-encode id/digest/timestamp)
         v2::TIMESTAMP_ROUTE => {
-            let pairs = parse_form_params(query, &body);
+            let pairs = match parse_form_params_keys(query, &body, &["id", "digest"]) {
+                Ok(p) => p,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
             let mut forward_pairs: Vec<(&str, &str)> = Vec::new();
             if let Some(id) = v2::form_get(&pairs, "id") {
                 forward_pairs.push(("id", id));
@@ -630,7 +745,7 @@ async fn handle_proxy_request(
                 } else {
                     format!("{base}{path}?{encoded}")
                 };
-                forward_upstream(client, Method::GET, &url, None, xff, Vec::new()).await
+                forward_upstream(client, Method::GET, &url, None, xff, Bytes::new()).await
             } else {
                 let url = format!("{base}{path}");
                 forward_upstream(
@@ -639,13 +754,16 @@ async fn handle_proxy_request(
                     &url,
                     Some("application/x-www-form-urlencoded"),
                     xff,
-                    encoded.into_bytes(),
+                    Bytes::from(encoded.into_bytes()),
                 )
                 .await
             }
         }
         v2::VERIFY_ROUTE => {
-            let pairs = parse_form_params(query, &body);
+            let pairs = match parse_form_params_keys(query, &body, &["id", "digest", "timestamp"]) {
+                Ok(p) => p,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
             let mut forward_pairs: Vec<(&str, &str)> = Vec::new();
             if let Some(id) = v2::form_get(&pairs, "id") {
                 forward_pairs.push(("id", id));
@@ -663,7 +781,7 @@ async fn handle_proxy_request(
                 } else {
                     format!("{base}{path}?{encoded}")
                 };
-                forward_upstream(client, Method::GET, &url, None, xff, Vec::new()).await
+                forward_upstream(client, Method::GET, &url, None, xff, Bytes::new()).await
             } else {
                 let url = format!("{base}{path}");
                 forward_upstream(
@@ -672,7 +790,7 @@ async fn handle_proxy_request(
                     &url,
                     Some("application/x-www-form-urlencoded"),
                     xff,
-                    encoded.into_bytes(),
+                    Bytes::from(encoded.into_bytes()),
                 )
                 .await
             }
@@ -687,7 +805,7 @@ async fn forward_upstream(
     url: &str,
     content_type: Option<&str>,
     xff: &str,
-    body: Vec<u8>,
+    body: Bytes,
 ) -> Response<Full<Bytes>> {
     match client
         .send(method, url, content_type, Some(xff), body)
@@ -710,10 +828,11 @@ async fn forward_upstream(
 async fn handle_store_request(
     backend: Arc<dyn Backend>,
     api_tokens: &[String],
+    limits: &ServerLimits,
     method: Method,
     path: &str,
     query: &str,
-    body: Vec<u8>,
+    body: Bytes,
 ) -> Response<Full<Bytes>> {
     match path {
         // ---- API v1 ----
@@ -749,6 +868,15 @@ async fn handle_store_request(
                     return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {err}"));
                 }
             };
+            if req.digests.len() > limits.max_batch_digests {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many digests in request (max {})",
+                        limits.max_batch_digests
+                    ),
+                );
+            }
             let (norm_hex, raw_digests) = match parse_and_dedup_digests(&req.digests) {
                 Ok(v) => v,
                 Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
@@ -760,12 +888,15 @@ async fn handle_store_request(
                         .into_iter()
                         .map(|r| map_store_code_to_v1(r.error_code))
                         .collect();
-                    json_ok(&v1::TimestampReply {
-                        id: req.id,
-                        server_timestamp: server_ts,
-                        digests: norm_hex,
-                        results: codes,
-                    })
+                    json_ok_bounded(
+                        &v1::TimestampReply {
+                            id: req.id,
+                            server_timestamp: server_ts,
+                            digests: norm_hex,
+                            results: codes,
+                        },
+                        limits.max_response_body_bytes,
+                    )
                 }
                 Ok(Err(err)) => store_err_response(err),
                 Err(err) => json_error(
@@ -784,32 +915,70 @@ async fn handle_store_request(
                     return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {err}"));
                 }
             };
+            if req.digests.len() > limits.max_verify_digests {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many digests in request (max {})",
+                        limits.max_verify_digests
+                    ),
+                );
+            }
+            if req.timestamps.len() > limits.max_verify_timestamps {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many timestamps in request (max {})",
+                        limits.max_verify_timestamps
+                    ),
+                );
+            }
             let raw_digests = match parse_digests_allow_dup(&req.digests) {
                 Ok(v) => v,
                 Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
             };
-            let timestamps = req.timestamps.clone();
+            let (unique_digests, digest_indices) = dedup_with_indices(&raw_digests);
+            let (unique_timestamps, ts_indices) = dedup_with_indices(&req.timestamps);
             let res = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-                let d_res = if raw_digests.is_empty() {
+                let d_res = if unique_digests.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get(&raw_digests)?
+                    backend.get(&unique_digests)?
                 };
-                let t_res = if timestamps.is_empty() {
+                let t_res = if unique_timestamps.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get_timestamps(&timestamps)?
+                    backend.get_timestamps(&unique_timestamps)?
                 };
                 Ok((d_res, t_res))
             })
             .await;
 
             match res {
-                Ok(Ok((d_res, t_res))) => json_ok(&v1::VerifyReply {
-                    id: req.id,
-                    digests: d_res.into_iter().map(to_v1_verify_digest).collect(),
-                    timestamps: t_res.into_iter().map(to_v1_verify_timestamp).collect(),
-                }),
+                Ok(Ok((d_res, t_res))) => {
+                    if estimated_verify_response_bytes(&d_res, &digest_indices, &t_res, &ts_indices)
+                        > limits.max_response_body_bytes
+                    {
+                        return json_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "response exceeds maximum allowed size",
+                        );
+                    }
+                    let unique_v1_d: Vec<v1::VerifyDigest> =
+                        d_res.into_iter().map(to_v1_verify_digest).collect();
+                    let unique_v1_t: Vec<v1::VerifyTimestamp> =
+                        t_res.into_iter().map(to_v1_verify_timestamp).collect();
+                    let digests = expand_from_indices(unique_v1_d, &digest_indices);
+                    let timestamps = expand_from_indices(unique_v1_t, &ts_indices);
+                    json_ok_bounded(
+                        &v1::VerifyReply {
+                            id: req.id,
+                            digests,
+                            timestamps,
+                        },
+                        limits.max_response_body_bytes,
+                    )
+                }
                 Ok(Err(err)) => store_err_response(err),
                 Err(err) => json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -861,7 +1030,15 @@ async fn handle_store_request(
         // ---- API v2 ----
         v2::STATUS_ROUTE => {
             let id = if method == Method::GET {
-                let pairs = v2::parse_urlencoded_form(query);
+                let pairs = match v2::parse_urlencoded_form_keys(
+                    query,
+                    &["id"],
+                    v2::DEFAULT_MAX_FORM_PAIRS,
+                    v2::DEFAULT_MAX_FORM_DECODED_BYTES,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                };
                 v2::form_get(&pairs, "id").unwrap_or("").to_string()
             } else if method == Method::POST {
                 if body.is_empty() {
@@ -886,7 +1063,10 @@ async fn handle_store_request(
             if method != Method::POST && method != Method::GET {
                 return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             }
-            let pairs = parse_form_params(query, &body);
+            let pairs = match parse_form_params_keys(query, &body, &["id", "digest"]) {
+                Ok(p) => p,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
             let id = v2::form_get(&pairs, "id").unwrap_or("").to_string();
             let digest_hex = v2::form_get(&pairs, "digest").unwrap_or("").trim();
             if !is_valid_sha256_hex(digest_hex) {
@@ -928,6 +1108,15 @@ async fn handle_store_request(
                     return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {err}"));
                 }
             };
+            if req.digests.len() > limits.max_batch_digests {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many digests in request (max {})",
+                        limits.max_batch_digests
+                    ),
+                );
+            }
             let (norm_hex, raw_digests) = match parse_and_dedup_digests(&req.digests) {
                 Ok(v) => v,
                 Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
@@ -939,12 +1128,15 @@ async fn handle_store_request(
                         .into_iter()
                         .map(|r| map_store_code_to_v2(r.error_code))
                         .collect();
-                    json_ok(&v2::TimestampBatchReply {
-                        id: req.id,
-                        server_timestamp: server_ts,
-                        digests: norm_hex,
-                        results: codes,
-                    })
+                    json_ok_bounded(
+                        &v2::TimestampBatchReply {
+                            id: req.id,
+                            server_timestamp: server_ts,
+                            digests: norm_hex,
+                            results: codes,
+                        },
+                        limits.max_response_body_bytes,
+                    )
                 }
                 Ok(Err(err)) => store_err_response(err),
                 Err(err) => json_error(
@@ -957,7 +1149,10 @@ async fn handle_store_request(
             if method != Method::POST && method != Method::GET {
                 return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             }
-            let pairs = parse_form_params(query, &body);
+            let pairs = match parse_form_params_keys(query, &body, &["id", "digest", "timestamp"]) {
+                Ok(p) => p,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+            };
             let id = v2::form_get(&pairs, "id").unwrap_or("").to_string();
             let digest_opt = v2::form_get(&pairs, "digest")
                 .map(str::trim)
@@ -975,11 +1170,14 @@ async fn handle_store_request(
                     match res {
                         Ok(Ok(mut list)) => {
                             let vd = list.pop().map(to_v2_verify_digest).unwrap_or_default();
-                            json_ok(&v2::VerifyReply {
-                                id,
-                                digest: vd,
-                                timestamp: v2::VerifyTimestamp::default(),
-                            })
+                            json_ok_bounded(
+                                &v2::VerifyReply {
+                                    id,
+                                    digest: vd,
+                                    timestamp: v2::VerifyTimestamp::default(),
+                                },
+                                limits.max_response_body_bytes,
+                            )
                         }
                         Ok(Err(err)) => store_err_response(err),
                         Err(err) => json_error(
@@ -996,12 +1194,24 @@ async fn handle_store_request(
                         tokio::task::spawn_blocking(move || backend.get_timestamps(&[ts])).await;
                     match res {
                         Ok(Ok(mut list)) => {
+                            if let Some(first) = list.first()
+                                && first.digests.len().saturating_mul(67)
+                                    > limits.max_response_body_bytes
+                            {
+                                return json_error(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "response exceeds maximum allowed size",
+                                );
+                            }
                             let vt = list.pop().map(to_v2_verify_timestamp).unwrap_or_default();
-                            json_ok(&v2::VerifyReply {
-                                id,
-                                digest: v2::VerifyDigest::default(),
-                                timestamp: vt,
-                            })
+                            json_ok_bounded(
+                                &v2::VerifyReply {
+                                    id,
+                                    digest: v2::VerifyDigest::default(),
+                                    timestamp: vt,
+                                },
+                                limits.max_response_body_bytes,
+                            )
                         }
                         Ok(Err(err)) => store_err_response(err),
                         Err(err) => json_error(
@@ -1030,32 +1240,70 @@ async fn handle_store_request(
                     return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {err}"));
                 }
             };
+            if req.digests.len() > limits.max_verify_digests {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many digests in request (max {})",
+                        limits.max_verify_digests
+                    ),
+                );
+            }
+            if req.timestamps.len() > limits.max_verify_timestamps {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "too many timestamps in request (max {})",
+                        limits.max_verify_timestamps
+                    ),
+                );
+            }
             let raw_digests = match parse_digests_allow_dup(&req.digests) {
                 Ok(v) => v,
                 Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
             };
-            let timestamps = req.timestamps.clone();
+            let (unique_digests, digest_indices) = dedup_with_indices(&raw_digests);
+            let (unique_timestamps, ts_indices) = dedup_with_indices(&req.timestamps);
             let res = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
-                let d_res = if raw_digests.is_empty() {
+                let d_res = if unique_digests.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get(&raw_digests)?
+                    backend.get(&unique_digests)?
                 };
-                let t_res = if timestamps.is_empty() {
+                let t_res = if unique_timestamps.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get_timestamps(&timestamps)?
+                    backend.get_timestamps(&unique_timestamps)?
                 };
                 Ok((d_res, t_res))
             })
             .await;
 
             match res {
-                Ok(Ok((d_res, t_res))) => json_ok(&v2::VerifyBatchReply {
-                    id: req.id,
-                    digests: d_res.into_iter().map(to_v2_verify_digest).collect(),
-                    timestamps: t_res.into_iter().map(to_v2_verify_timestamp).collect(),
-                }),
+                Ok(Ok((d_res, t_res))) => {
+                    if estimated_verify_response_bytes(&d_res, &digest_indices, &t_res, &ts_indices)
+                        > limits.max_response_body_bytes
+                    {
+                        return json_error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "response exceeds maximum allowed size",
+                        );
+                    }
+                    let unique_v2_d: Vec<v2::VerifyDigest> =
+                        d_res.into_iter().map(to_v2_verify_digest).collect();
+                    let unique_v2_t: Vec<v2::VerifyTimestamp> =
+                        t_res.into_iter().map(to_v2_verify_timestamp).collect();
+                    let digests = expand_from_indices(unique_v2_d, &digest_indices);
+                    let timestamps = expand_from_indices(unique_v2_t, &ts_indices);
+                    json_ok_bounded(
+                        &v2::VerifyBatchReply {
+                            id: req.id,
+                            digests,
+                            timestamps,
+                        },
+                        limits.max_response_body_bytes,
+                    )
+                }
                 Ok(Err(err)) => store_err_response(err),
                 Err(err) => json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1115,7 +1363,15 @@ async fn handle_store_request(
                     }
                 }
             } else if method == Method::GET {
-                let pairs = v2::parse_urlencoded_form(query);
+                let pairs = match v2::parse_urlencoded_form_keys(
+                    query,
+                    &["number", "n"],
+                    v2::DEFAULT_MAX_FORM_PAIRS,
+                    v2::DEFAULT_MAX_FORM_DECODED_BYTES,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                };
                 match v2::form_get(&pairs, "number").or_else(|| v2::form_get(&pairs, "n")) {
                     Some(s) => match s.parse::<i32>() {
                         Ok(v) => v,
@@ -1131,9 +1387,12 @@ async fn handle_store_request(
 
             let res = tokio::task::spawn_blocking(move || backend.last_digests(n)).await;
             match res {
-                Ok(Ok(list)) => json_ok(&v2::LastDigestsReply {
-                    digests: list.into_iter().map(to_v2_verify_digest).collect(),
-                }),
+                Ok(Ok(list)) => json_ok_bounded(
+                    &v2::LastDigestsReply {
+                        digests: list.into_iter().map(to_v2_verify_digest).collect(),
+                    },
+                    limits.max_response_body_bytes,
+                ),
                 Ok(Err(err)) => store_err_response(err),
                 Err(err) => json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1145,14 +1404,86 @@ async fn handle_store_request(
     }
 }
 
-fn parse_form_params(query: &str, body: &[u8]) -> Vec<(String, String)> {
-    let mut pairs = v2::parse_urlencoded_form(query);
+fn parse_form_params_keys(
+    query: &str,
+    body: &[u8],
+    allowed_keys: &[&str],
+) -> Result<Vec<(String, String)>, v2::FormError> {
+    let mut pairs = v2::parse_urlencoded_form_keys(
+        query,
+        allowed_keys,
+        v2::DEFAULT_MAX_FORM_PAIRS,
+        v2::DEFAULT_MAX_FORM_DECODED_BYTES,
+    )?;
     if !body.is_empty()
         && let Ok(s) = std::str::from_utf8(body)
     {
-        pairs.extend(v2::parse_urlencoded_form(s));
+        let used_bytes: usize = pairs
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
+        let remaining_bytes = v2::DEFAULT_MAX_FORM_DECODED_BYTES.saturating_sub(used_bytes);
+        let body_pairs = v2::parse_urlencoded_form_keys(
+            s,
+            allowed_keys,
+            v2::DEFAULT_MAX_FORM_PAIRS,
+            remaining_bytes,
+        )?;
+        for (k, v) in body_pairs {
+            if !pairs.iter().any(|(ek, _)| ek == &k) {
+                pairs.push((k, v));
+            }
+        }
     }
-    pairs
+    Ok(pairs)
+}
+
+fn dedup_with_indices<T: Copy + Eq + std::hash::Hash>(items: &[T]) -> (Vec<T>, Vec<usize>) {
+    let mut unique = Vec::with_capacity(items.len());
+    let mut seen: HashMap<T, usize> = HashMap::with_capacity(items.len());
+    let mut indices = Vec::with_capacity(items.len());
+    for &item in items {
+        if let Some(&idx) = seen.get(&item) {
+            indices.push(idx);
+        } else {
+            let idx = unique.len();
+            seen.insert(item, idx);
+            unique.push(item);
+            indices.push(idx);
+        }
+    }
+    (unique, indices)
+}
+
+fn expand_from_indices<T: Clone>(unique: Vec<T>, indices: &[usize]) -> Vec<T> {
+    if unique.len() == indices.len() {
+        return unique;
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        out.push(unique[idx].clone());
+    }
+    out
+}
+
+fn estimated_verify_response_bytes(
+    d_res: &[GetResult],
+    digest_indices: &[usize],
+    t_res: &[TimestampResult],
+    ts_indices: &[usize],
+) -> usize {
+    let mut total = 64usize;
+    for &idx in digest_indices {
+        let hashes = d_res[idx].merkle_path.hashes.len();
+        let entry_est = 220usize.saturating_add(hashes.saturating_mul(96));
+        total = total.saturating_add(entry_est);
+    }
+    for &idx in ts_indices {
+        let digests = t_res[idx].digests.len();
+        let entry_est = 220usize.saturating_add(digests.saturating_mul(67));
+        total = total.saturating_add(entry_est);
+    }
+    total
 }
 
 fn parse_and_dedup_digests(digests: &[String]) -> Result<(Vec<String>, Vec<Digest>), String> {
@@ -1291,7 +1622,14 @@ fn hash_to_string_or_empty(h: Hash) -> String {
 }
 
 fn check_api_token(query: &str, valid_tokens: &[String]) -> bool {
-    let pairs = v2::parse_urlencoded_form(query);
+    let Ok(pairs) = v2::parse_urlencoded_form_keys(
+        query,
+        &["apitoken"],
+        v2::DEFAULT_MAX_FORM_PAIRS,
+        MAX_API_TOKEN_BYTES,
+    ) else {
+        return false;
+    };
     let Some(candidate) = v2::form_get(&pairs, "apitoken") else {
         return false;
     };
@@ -1331,6 +1669,30 @@ fn store_err_response(err: StoreError) -> Response<Full<Bytes>> {
     }
 }
 
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "response exceeds maximum allowed size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_ok<T: serde::Serialize>(payload: &T) -> Response<Full<Bytes>> {
     match serde_json::to_vec(payload) {
         Ok(bytes) => Response::builder()
@@ -1338,6 +1700,29 @@ fn json_ok<T: serde::Serialize>(payload: &T) -> Response<Full<Bytes>> {
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .body(Full::new(Bytes::from(bytes)))
             .expect("build JSON response"),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("serialize JSON: {err}"),
+        ),
+    }
+}
+
+fn json_ok_bounded<T: serde::Serialize>(payload: &T, max_bytes: usize) -> Response<Full<Bytes>> {
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        limit: max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, payload) {
+        Ok(()) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(Full::new(Bytes::from(writer.buf)))
+            .expect("build JSON response"),
+        Err(_) if writer.exceeded => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "response exceeds maximum allowed size",
+        ),
         Err(err) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("serialize JSON: {err}"),
@@ -1441,6 +1826,7 @@ mod tests {
             enable_collections: true,
             max_digests: 20,
             flush_interval_secs: None,
+            server_limits: ServerLimits::default(),
         }
     }
 
@@ -1544,5 +1930,222 @@ mod tests {
 
         proxy_srv.shutdown().await;
         store_srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn listener_enforces_connection_cap_and_timeouts() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::TcpStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            RedbBackend::open(&dir.path().join("data"), RedbBackendConfig::default()).unwrap(),
+        );
+        let mut cfg = test_config(dir.path(), None, None);
+        cfg.server_limits.max_connections = 1;
+        cfg.server_limits.tls_handshake_timeout = Duration::from_millis(120);
+        cfg.server_limits.header_read_timeout = Duration::from_millis(150);
+        cfg.server_limits.body_read_timeout = Duration::from_millis(150);
+
+        let srv = DcrtimedServer::start(cfg, Logger::silent(), Some(backend as Arc<dyn Backend>))
+            .await
+            .expect("start server");
+        let addr = srv.addrs()[0];
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+
+        // Open a raw TCP socket that stalls during TLS handshake.
+        // Because tls_handshake_timeout is 120ms, the server must close it promptly
+        // and release the single connection permit.
+        let mut stalled = TcpStream::connect(addr).await.expect("connect stalled");
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut buf))
+            .await
+            .expect("stalled TLS socket must be closed by timeout");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "expected EOF/reset on stalled TLS socket, got {read_res:?}"
+        );
+
+        // Immediately afterwards, a real HTTPS request must succeed cleanly.
+        let resp = tokio::task::spawn_blocking(move || {
+            let client = SyncHttpClient::new(Some(&ca), false).unwrap();
+            client.get(&format!("https://{addr}/version")).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+
+        // Hold the sole connection slot occupied and verify shutdown still completes without deadlock.
+        let _held = TcpStream::connect(addr).await.expect("connect held");
+        tokio::time::timeout(Duration::from_secs(2), srv.shutdown())
+            .await
+            .expect("shutdown must not deadlock with active connections");
+    }
+
+    #[tokio::test]
+    async fn server_rejects_form_flood_and_caps_dedups_verify_batches() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingBackend {
+            inner: RedbBackend,
+            get_item_calls: AtomicUsize,
+            ts_item_calls: AtomicUsize,
+        }
+
+        impl Backend for CountingBackend {
+            fn get(&self, digests: &[Digest]) -> Result<Vec<GetResult>, StoreError> {
+                self.get_item_calls
+                    .fetch_add(digests.len(), Ordering::SeqCst);
+                self.inner.get(digests)
+            }
+            fn get_timestamps(
+                &self,
+                timestamps: &[i64],
+            ) -> Result<Vec<TimestampResult>, StoreError> {
+                self.ts_item_calls
+                    .fetch_add(timestamps.len(), Ordering::SeqCst);
+                self.inner.get_timestamps(timestamps)
+            }
+            fn last_digests(&self, n: i32) -> Result<Vec<GetResult>, StoreError> {
+                self.inner.last_digests(n)
+            }
+            fn put(
+                &self,
+                hashes: &[Digest],
+            ) -> Result<(i64, Vec<dcrtimed_store::PutResult>), StoreError> {
+                self.inner.put(hashes)
+            }
+            fn do_flush(&self) -> Result<usize, StoreError> {
+                self.inner.do_flush()
+            }
+            fn dump(&self, writer: &mut dyn io::Write, verbose: bool) -> Result<(), StoreError> {
+                self.inner.dump(writer, verbose)
+            }
+            fn fsck(&self, options: &dcrtimed_store::FsckOptions) -> Result<(), StoreError> {
+                self.inner.fsck(options)
+            }
+            fn get_balance(&self) -> Result<dcrtimed_store::GetBalanceResult, StoreError> {
+                self.inner.get_balance()
+            }
+            fn last_anchor(&self) -> Result<dcrtimed_store::LastAnchorResult, StoreError> {
+                self.inner.last_anchor()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let inner = RedbBackend::open(
+            &dir.path().join("data"),
+            RedbBackendConfig {
+                enable_collections: true,
+                confirmations: 6,
+                wallet: Some(Arc::new(StubWallet)),
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .unwrap();
+
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+        let (ts0, _) = inner.put(&[d1, d2]).unwrap();
+        clock_val.store(1_700_003_600, Ordering::SeqCst);
+        assert_eq!(inner.do_flush().unwrap(), 1);
+
+        let counting = Arc::new(CountingBackend {
+            inner,
+            get_item_calls: AtomicUsize::new(0),
+            ts_item_calls: AtomicUsize::new(0),
+        });
+
+        let mut cfg = test_config(dir.path(), None, None);
+        cfg.server_limits.max_verify_digests = 10;
+        cfg.server_limits.max_verify_timestamps = 4;
+        cfg.server_limits.max_response_body_bytes = 4096;
+
+        let srv = DcrtimedServer::start(
+            cfg,
+            Logger::silent(),
+            Some(Arc::clone(&counting) as Arc<dyn Backend>),
+        )
+        .await
+        .expect("start server");
+        let addr = srv.addrs()[0];
+        let ca = fs::read(dir.path().join("https.cert")).unwrap();
+        let counting_c = Arc::clone(&counting);
+
+        tokio::task::spawn_blocking(move || {
+            let client = SyncHttpClient::new(Some(&ca), false).unwrap();
+            let base = format!("https://{addr}");
+
+            // 1. Form flood (`a=&` repeated 50,000 times) rejected with 400 Bad Request.
+            let flood = "a=&".repeat(50_000);
+            let flood_resp = client
+                .post_form(&format!("{base}/v2/timestamp"), flood.as_bytes())
+                .unwrap();
+            assert_eq!(flood_resp.status, 400);
+
+            // 2. Duplicate digests & timestamps in verify batch are deduped before backend
+            //    while preserving caller order and count.
+            let d1_hex = encode_hex_lower(&d1);
+            let d2_hex = encode_hex_lower(&d2);
+            let req = v2::VerifyBatch {
+                id: "dup-check".to_string(),
+                digests: vec![d1_hex.clone(), d2_hex.clone(), d1_hex.clone()],
+                timestamps: vec![ts0, ts0],
+            };
+            let resp = client
+                .post_json(
+                    &format!("{base}/v2/verify/batch"),
+                    &serde_json::to_vec(&req).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            let reply: v2::VerifyBatchReply = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(reply.digests.len(), 3);
+            assert_eq!(reply.digests[0].digest, d1_hex);
+            assert_eq!(reply.digests[1].digest, d2_hex);
+            assert_eq!(reply.digests[2].digest, d1_hex);
+            assert_eq!(reply.timestamps.len(), 2);
+            // Backend was called only for the 2 unique digests and 1 unique timestamp!
+            assert_eq!(counting_c.get_item_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(counting_c.ts_item_calls.load(Ordering::SeqCst), 1);
+
+            // 3. Exceeding max_verify_digests returns 400 Bad Request.
+            let over_digests = v2::VerifyBatch {
+                id: String::new(),
+                digests: vec![d1_hex.clone(); 11],
+                timestamps: Vec::new(),
+            };
+            let over_resp = client
+                .post_json(
+                    &format!("{base}/v2/verify/batch"),
+                    &serde_json::to_vec(&over_digests).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(over_resp.status, 400);
+
+            // 4. Exceeding max_response_body_bytes returns 413 Payload Too Large.
+            let big_reply_req = v2::VerifyBatch {
+                id: "x".repeat(4500),
+                digests: vec![d1_hex],
+                timestamps: Vec::new(),
+            };
+            let too_large = client
+                .post_json(
+                    &format!("{base}/v2/verify/batch"),
+                    &serde_json::to_vec(&big_reply_req).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(too_large.status, 413);
+        })
+        .await
+        .unwrap();
+
+        srv.shutdown().await;
     }
 }

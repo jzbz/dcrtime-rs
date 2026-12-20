@@ -216,10 +216,16 @@ impl Logger {
         }
     }
 
+    /// Returns `true` if `level` meets or exceeds `sub`'s configured threshold.
+    #[must_use]
+    pub fn is_enabled(&self, sub: Subsystem, level: Level) -> bool {
+        let min_lvl = self.levels[sub as usize].load(Ordering::Relaxed);
+        (level as u8) >= min_lvl
+    }
+
     /// Emits a formatted log line if `level` meets or exceeds `sub`'s threshold.
     pub fn log(&self, sub: Subsystem, level: Level, msg: &str) {
-        let min_lvl = self.levels[sub as usize].load(Ordering::Relaxed);
-        if (level as u8) < min_lvl {
+        if !self.is_enabled(sub, level) {
             return;
         }
         let now_secs = SystemTime::now()
@@ -268,4 +274,19 @@ impl Logger {
 pub fn validate_debug_level(spec: &str) -> Result<(), String> {
     let tmp = Logger::new(false);
     tmp.apply_debug_level(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_enabled_tracks_per_subsystem_thresholds() {
+        let logger = Logger::new(false);
+        assert!(!logger.is_enabled(Subsystem::Dcrt, Level::Debug));
+        assert!(logger.is_enabled(Subsystem::Dcrt, Level::Info));
+        logger.apply_debug_level("DCRT=debug").expect("apply");
+        assert!(logger.is_enabled(Subsystem::Dcrt, Level::Debug));
+        assert!(!logger.is_enabled(Subsystem::Fsbe, Level::Debug));
+    }
 }

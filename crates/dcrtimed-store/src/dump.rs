@@ -250,6 +250,7 @@ impl RedbBackend {
         reader: R,
         verbose: bool,
     ) -> Result<usize, StoreError> {
+        let _wguard = self.write_lock();
         let mut buf_reader = BufReader::new(reader);
         // Peek first non-empty line; if it begins with `=== Root:`, consume it.
         let mut first_line = String::new();
@@ -395,6 +396,7 @@ impl RedbBackend {
         }
         wtx.commit()
             .map_err(|err| StoreError::Internal(format!("commit restore tx: {err}")))?;
+        self.sync_indexes_and_caches()?;
         Ok(restored_records)
     }
 }

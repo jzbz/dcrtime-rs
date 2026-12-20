@@ -10,7 +10,7 @@
 pub mod v1;
 pub mod v2;
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use dcroxide_certgen::civil_from_unix;
 use dcroxide_txscript::{OP_DATA_32, OP_RETURN};
@@ -99,9 +99,11 @@ pub fn decode_sha256_hex(s: &str) -> Result<Digest, ApiError> {
 /// Encodes `bytes` as lowercase hexadecimal.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
+        out.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
     }
     out
 }
@@ -244,6 +246,21 @@ pub fn format_bucket_dir(ts: i64) -> String {
     format!("{year:04}-{month:02}/{day:02}/{hour:02}{min:02}{sec:02}")
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let digit = u32::from(b.wrapping_sub(b'0'));
+        val = val.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(val)
+}
+
 /// Parses an upstream bucket directory string (`YYYY-MM/DD/HHMMSS` UTC) into
 /// UNIX seconds.
 #[must_use]
@@ -252,12 +269,12 @@ pub fn parse_bucket_dir(s: &str) -> Option<i64> {
     if b.len() != 17 || b[4] != b'-' || b[7] != b'/' || b[10] != b'/' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: u32 = s[11..13].parse().ok()?;
-    let min: u32 = s[13..15].parse().ok()?;
-    let sec: u32 = s[15..17].parse().ok()?;
+    let year = i64::from(parse_ascii_u32(&b[0..4])?);
+    let month = parse_ascii_u32(&b[5..7])?;
+    let day = parse_ascii_u32(&b[8..10])?;
+    let hour = parse_ascii_u32(&b[11..13])?;
+    let min = parse_ascii_u32(&b[13..15])?;
+    let sec = parse_ascii_u32(&b[15..17])?;
     unix_from_civil(year, month, day, hour, min, sec)
 }
 
@@ -276,12 +293,12 @@ pub fn parse_compact_timestamp(s: &str) -> Option<i64> {
     if b.len() != 15 || b[8] != b'.' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[4..6].parse().ok()?;
-    let day: u32 = s[6..8].parse().ok()?;
-    let hour: u32 = s[9..11].parse().ok()?;
-    let min: u32 = s[11..13].parse().ok()?;
-    let sec: u32 = s[13..15].parse().ok()?;
+    let year = i64::from(parse_ascii_u32(&b[0..4])?);
+    let month = parse_ascii_u32(&b[4..6])?;
+    let day = parse_ascii_u32(&b[6..8])?;
+    let hour = parse_ascii_u32(&b[9..11])?;
+    let min = parse_ascii_u32(&b[11..13])?;
+    let sec = parse_ascii_u32(&b[13..15])?;
     unix_from_civil(year, month, day, hour, min, sec)
 }
 
@@ -408,6 +425,24 @@ mod tests {
         assert_eq!(format_unix_date_utc(0), "Thu Jan  1 00:00:00 UTC 1970");
         assert_eq!(parse_bucket_dir("2017-02/29/000000"), None);
         assert_eq!(parse_bucket_dir("2020-02/29/000000"), Some(1_582_934_400));
+        // Multi-byte UTF-8 sequences matching exact byte length must return None, not panic.
+        assert_eq!(parse_bucket_dir("2020-01/01/€€"), None);
+        assert_eq!(parse_bucket_dir("€a-01/01/000000"), None);
+        assert_eq!(parse_compact_timestamp("20200101.€€"), None);
+        assert_eq!(parse_compact_timestamp("€a010101.000000"), None);
+        // Non-digit ASCII signs must also be rejected.
+        assert_eq!(parse_bucket_dir("+202-01/01/+1+2+3"), None);
+        assert_eq!(parse_compact_timestamp("+2020101.+1+2+3"), None);
+    }
+
+    #[test]
+    fn encode_hex_lower_all_bytes() {
+        let all: Vec<u8> = (0u8..=255).collect();
+        let encoded = encode_hex_lower(&all);
+        assert_eq!(encoded.len(), 512);
+        assert!(encoded.starts_with("000102030405060708090a0b0c0d0e0f"));
+        assert!(encoded.ends_with("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));
+        assert_eq!(decode_hex(&encoded).expect("decode"), all);
     }
 
     #[test]

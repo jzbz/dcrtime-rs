@@ -32,6 +32,8 @@ pub const FILESYSTEM_ACTION_HEADER: &str = "header";
 pub const FILESYSTEM_ACTION_DELETE_TIMESTAMP: &str = "deletetimestamp";
 /// Journal action tag for deleting a stale unflushed digest already in global DB.
 pub const FILESYSTEM_ACTION_DELETE_DIGEST: &str = "deletedigest";
+/// Journal action tag for deleting a corrupted global digest entry pointing at an unflushed bucket.
+pub const FILESYSTEM_ACTION_DELETE_GLOBAL_DIGEST: &str = "deleteglobaldigest";
 /// Journal action tag for deleting a duplicate digest across buckets.
 pub const FILESYSTEM_ACTION_DELETE_DUPLICATE: &str = "deleteduplicate";
 
@@ -181,13 +183,16 @@ impl RedbBackend {
         };
 
         let mut empties: BTreeSet<i64> = BTreeSet::new();
-        self.fsck_phase1_buckets(options, http_client.as_ref(), &mut empties)?;
+        let res = (|| -> Result<(), StoreError> {
+            self.fsck_phase1_buckets(options, http_client.as_ref(), &mut empties)?;
 
-        println!("--- Phase 2: checking global timestamp database");
-        self.fsck_phase2_global(options, &mut empties)?;
+            println!("--- Phase 2: checking global timestamp database");
+            self.fsck_phase2_global(options, &mut empties)?;
 
-        println!("--- Phase 3: checking duplicate digests");
-        let res = self.fsck_phase3_dups(options);
+            println!("--- Phase 3: checking duplicate digests");
+            self.fsck_phase3_dups(options)
+        })();
+        let _ = self.sync_indexes_and_caches();
         println!(
             "=== FSCK completed {}",
             format_unix_date_utc(now_unix_secs())
@@ -299,6 +304,7 @@ impl RedbBackend {
             } else {
                 // 2. Unflushed bucket: ensure digests do not already exist in global DB
                 let mut to_delete: Vec<Digest> = Vec::new();
+                let mut to_delete_global: Vec<Digest> = Vec::new();
                 {
                     let rtx = self
                         .db()
@@ -336,25 +342,57 @@ impl RedbBackend {
                                     );
                                     to_delete.push(h);
                                 }
+                            } else {
+                                println!(
+                                    "   *** ERROR global digest points to unflushed bucket: {hex_h} {ts}"
+                                );
+                                write_journal(
+                                    options.file.as_deref(),
+                                    FILESYSTEM_ACTION_DELETE_GLOBAL_DIGEST,
+                                    &FilesystemDeleteDigest {
+                                        version: FILESYSTEM_ACTION_VERSION,
+                                        timestamp: ts,
+                                        global_timestamp: dbts,
+                                        digest: hex_h.clone(),
+                                    },
+                                )?;
+                                if options.fix {
+                                    println!(
+                                        "   *** FIXING global digest for unflushed bucket: delete global {hex_h} {ts}"
+                                    );
+                                    to_delete_global.push(h);
+                                }
                             }
                         }
                     }
                 }
 
-                if !to_delete.is_empty() {
+                if !to_delete.is_empty() || !to_delete_global.is_empty() {
                     let wtx = self
                         .db()
                         .begin_write()
                         .map_err(|err| StoreError::Internal(format!("begin write: {err}")))?;
                     {
-                        let mut bd_tbl = wtx.open_table(BUCKET_DIGESTS).map_err(|err| {
-                            StoreError::Internal(format!("open bucket_digests: {err}"))
-                        })?;
-                        for h in &to_delete {
-                            bd_tbl.remove((ts, h)).map_err(|err| {
-                                StoreError::Internal(format!("delete bucket digest: {err}"))
+                        if !to_delete.is_empty() {
+                            let mut bd_tbl = wtx.open_table(BUCKET_DIGESTS).map_err(|err| {
+                                StoreError::Internal(format!("open bucket_digests: {err}"))
                             })?;
-                            digests.remove(h);
+                            for h in &to_delete {
+                                bd_tbl.remove((ts, h)).map_err(|err| {
+                                    StoreError::Internal(format!("delete bucket digest: {err}"))
+                                })?;
+                                digests.remove(h);
+                            }
+                        }
+                        if !to_delete_global.is_empty() {
+                            let mut global_tbl = wtx.open_table(GLOBAL_DIGESTS).map_err(|err| {
+                                StoreError::Internal(format!("open global_digests: {err}"))
+                            })?;
+                            for h in &to_delete_global {
+                                global_tbl.remove(h).map_err(|err| {
+                                    StoreError::Internal(format!("delete global digest: {err}"))
+                                })?;
+                            }
                         }
                     }
                     wtx.commit()
@@ -390,6 +428,9 @@ impl RedbBackend {
             let bd_tbl = rtx
                 .open_table(BUCKET_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
+            let flush_tbl = rtx
+                .open_table(FLUSH_RECORDS)
+                .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
 
             for entry in global_tbl
                 .iter()
@@ -416,6 +457,16 @@ impl RedbBackend {
                 if empties.contains(&ts) {
                     return Err(StoreError::Internal(format!(
                         "   *** ERROR global pointer to empty timestamp: {} ({ts})",
+                        format_bucket_dir(ts)
+                    )));
+                }
+                let has_flush = flush_tbl
+                    .get(ts)
+                    .map_err(|err| StoreError::Internal(format!("flush record lookup: {err}")))?
+                    .is_some();
+                if !has_flush {
+                    return Err(StoreError::Internal(format!(
+                        "   *** ERROR global pointer to unflushed timestamp: {} ({ts}) {hex_h}",
                         format_bucket_dir(ts)
                     )));
                 }
@@ -645,11 +696,12 @@ impl RedbBackend {
     /// Returns [`StoreError`] if the bucket has no flush record or a database
     /// error occurs.
     pub fn unflush_bucket(&self, ts: i64, reset_only: bool) -> Result<&'static str, StoreError> {
+        let _wguard = self.write_lock();
         let wtx = self
             .db()
             .begin_write()
             .map_err(|err| StoreError::Internal(format!("begin unflush write: {err}")))?;
-        let action = {
+        let (action, tx_hash) = {
             let mut flush_tbl = wtx
                 .open_table(FLUSH_RECORDS)
                 .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
@@ -666,8 +718,9 @@ impl RedbBackend {
 
             let mut fr: FlushRecord = serde_json::from_slice(&raw)
                 .map_err(|err| StoreError::Internal(format!("decode flush record: {err}")))?;
+            let tx_hash = fr.tx;
 
-            if reset_only {
+            let action = if reset_only {
                 fr.chain_timestamp = 0;
                 let encoded = serde_json::to_vec(&fr)
                     .map_err(|err| StoreError::Internal(format!("encode flush record: {err}")))?;
@@ -691,10 +744,12 @@ impl RedbBackend {
                     }
                 }
                 "unflushed"
-            }
+            };
+            (action, tx_hash)
         };
         wtx.commit()
             .map_err(|err| StoreError::Internal(format!("commit unflush: {err}")))?;
+        self.note_bucket_unflushed(ts, &tx_hash, reset_only);
         Ok(action)
     }
 }

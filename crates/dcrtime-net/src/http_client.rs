@@ -5,15 +5,16 @@
 //! Pure-Rust synchronous and asynchronous HTTP/1.1 + TLS clients over `rustls`
 //! and `dcroxide-tlscrypto`.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dcrtime_api::ErrorReply;
 use flate2::read::GzDecoder;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use tokio::net::TcpStream as AsyncTcpStream;
@@ -28,6 +29,9 @@ pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
+const MAX_IDLE_CONNS_PER_HOST: usize = 8;
+const MAX_POOL_HOSTS: usize = 16;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(20);
 
 /// An HTTP response returned by [`SyncHttpClient`] or [`AsyncHttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,12 +551,22 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+struct PooledConn {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
 /// Pure-Rust asynchronous HTTPS client built on `tokio-rustls` and `hyper`
 /// HTTP/1.1 (used by `dcrtimed` in proxy mode to forward to `storehost`).
+///
+/// Maintains a small bounded pool of persistent HTTP/1.1 keep-alive connections
+/// per upstream host and enforces an 8 MiB response size limit while streaming
+/// response frames.
 #[derive(Clone)]
 pub struct AsyncHttpClient {
     tls_config: Arc<ClientConfig>,
     timeout: Duration,
+    pool: Arc<Mutex<HashMap<String, Vec<PooledConn>>>>,
 }
 
 impl AsyncHttpClient {
@@ -563,7 +577,78 @@ impl AsyncHttpClient {
         Self {
             tls_config,
             timeout: DEFAULT_HTTP_TIMEOUT,
+            pool: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn pop_pooled(
+        &self,
+        pool_key: &str,
+    ) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+        let mut map = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = map.get_mut(pool_key)?;
+        while let Some(entry) = conns.pop() {
+            if entry.last_used.elapsed() < IDLE_CONN_TTL && !entry.sender.is_closed() {
+                return Some(entry.sender);
+            }
+        }
+        map.remove(pool_key);
+        None
+    }
+
+    fn put_pooled(
+        &self,
+        pool_key: String,
+        sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    ) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !map.contains_key(&pool_key) && map.len() >= MAX_POOL_HOSTS {
+            return;
+        }
+        let conns = map.entry(pool_key).or_default();
+        conns.retain(|c| c.last_used.elapsed() < IDLE_CONN_TTL && !c.sender.is_closed());
+        if conns.len() < MAX_IDLE_CONNS_PER_HOST {
+            conns.push(PooledConn {
+                sender,
+                last_used: Instant::now(),
+            });
+        }
+    }
+
+    async fn connect_http1(
+        &self,
+        addr: &str,
+        host: &str,
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+        let server_name = server_name_for_host(host)?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let tcp = AsyncTcpStream::connect(addr)
+            .await
+            .map_err(|err| format!("connect {addr}: {err}"))?;
+        let _ = tcp.set_nodelay(true);
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| format!("TLS handshake with {addr}: {err}"))?;
+
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|err| format!("HTTP/1 handshake with {addr}: {err}"))?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        Ok(sender)
     }
 
     /// Sends an HTTP/1.1 request over TLS to `url` and returns the full
@@ -571,60 +656,95 @@ impl AsyncHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error on timeout, URL error, TCP/TLS failure, or HTTP error.
+    /// Returns an error on timeout, URL error, TCP/TLS failure, oversized
+    /// response body, or HTTP error.
     pub async fn send(
         &self,
         method: http::Method,
         url: &str,
         content_type: Option<&str>,
         forwarded_for: Option<&str>,
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
     ) -> Result<HttpResponse, String> {
         let parsed = parse_url(url)?;
         let addr = parsed.socket_addr();
-        let server_name = server_name_for_host(&parsed.host)?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let pool_key = format!("{}:{}", parsed.host, parsed.port);
+        let body_bytes = body.into();
+        let client = self.clone();
+        let content_type_owned = content_type.map(ToString::to_string);
+        let forwarded_for_owned = forwarded_for.map(ToString::to_string);
 
         tokio::time::timeout(self.timeout, async move {
-            let tcp = AsyncTcpStream::connect(&addr)
-                .await
-                .map_err(|err| format!("connect {addr}: {err}"))?;
-            let _ = tcp.set_nodelay(true);
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|err| format!("TLS handshake with {addr}: {err}"))?;
+            let build_req = |body_slice: Bytes| -> Result<http::Request<Full<Bytes>>, String> {
+                let mut req_builder = http::Request::builder()
+                    .method(method.clone())
+                    .uri(&parsed.path_and_query)
+                    .header(http::header::HOST, parsed.host_header());
+                if let Some(ref ct) = content_type_owned
+                    && !ct.is_empty()
+                {
+                    req_builder = req_builder.header(http::header::CONTENT_TYPE, ct.as_str());
+                }
+                if let Some(ref xff) = forwarded_for_owned
+                    && !xff.is_empty()
+                {
+                    req_builder = req_builder.header("X-Forwarded-For", xff.as_str());
+                }
+                req_builder
+                    .body(Full::new(body_slice))
+                    .map_err(|err| format!("build HTTP request: {err}"))
+            };
 
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|err| format!("HTTP/1 handshake with {addr}: {err}"))?;
-
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
-            let mut req_builder = http::Request::builder()
-                .method(method)
-                .uri(&parsed.path_and_query)
-                .header(http::header::HOST, parsed.host_header());
-            if let Some(ct) = content_type
-                && !ct.is_empty()
-            {
-                req_builder = req_builder.header(http::header::CONTENT_TYPE, ct);
+            // Try to reuse a healthy idle keep-alive connection from the pool first.
+            let mut sender_and_reused: Option<(
+                hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+                bool,
+            )> = None;
+            while let Some(mut candidate) = client.pop_pooled(&pool_key) {
+                if candidate.ready().await.is_ok() {
+                    sender_and_reused = Some((candidate, true));
+                    break;
+                }
             }
-            if let Some(xff) = forwarded_for
-                && !xff.is_empty()
-            {
-                req_builder = req_builder.header("X-Forwarded-For", xff);
-            }
-            let req = req_builder
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|err| format!("build HTTP request: {err}"))?;
 
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|err| format!("send HTTP request to {addr}: {err}"))?;
+            let (mut sender, reused) = match sender_and_reused {
+                Some(pair) => pair,
+                None => {
+                    let mut fresh = client.connect_http1(&addr, &parsed.host).await?;
+                    fresh
+                        .ready()
+                        .await
+                        .map_err(|err| format!("HTTP/1 connection not ready for {addr}: {err}"))?;
+                    (fresh, false)
+                }
+            };
+
+            let req = build_req(body_bytes.clone())?;
+            let resp = match sender.send_request(req).await {
+                Ok(resp) => resp,
+                Err(err)
+                    if reused
+                        && (err.is_closed()
+                            || err.is_incomplete_message()
+                            || err.is_canceled()) =>
+                {
+                    // Stale keep-alive connection was closed by upstream; reconnect once.
+                    let mut fresh = client.connect_http1(&addr, &parsed.host).await?;
+                    fresh
+                        .ready()
+                        .await
+                        .map_err(|e| format!("HTTP/1 connection not ready for {addr}: {e}"))?;
+                    sender = fresh;
+                    let retry_req = build_req(body_bytes)?;
+                    sender
+                        .send_request(retry_req)
+                        .await
+                        .map_err(|e| format!("send HTTP request to {addr}: {e}"))?
+                }
+                Err(err) => {
+                    return Err(format!("send HTTP request to {addr}: {err}"));
+                }
+            };
 
             let status = resp.status().as_u16();
             let status_text = format!(
@@ -641,14 +761,43 @@ impl AsyncHttpClient {
                 .unwrap_or("")
                 .to_string();
 
-            let collected = resp
-                .into_body()
+            let server_wants_close = resp.version() == http::Version::HTTP_10
+                || resp
+                    .headers()
+                    .get_all(http::header::CONNECTION)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|v| {
+                        v.split(',')
+                            .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                    });
+
+            if let Some(cl_val) = resp
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                && cl_val > MAX_BODY_BYTES
+            {
+                return Err("backend response exceeded safety limit".to_string());
+            }
+
+            let collected = Limited::new(resp.into_body(), MAX_BODY_BYTES)
                 .collect()
                 .await
-                .map_err(|err| format!("read response body from {addr}: {err}"))?
+                .map_err(|err| {
+                    if err.is::<LengthLimitError>() {
+                        "backend response exceeded safety limit".to_string()
+                    } else {
+                        format!("read response body from {addr}: {err}")
+                    }
+                })?
                 .to_bytes();
-            if collected.len() > MAX_BODY_BYTES {
-                return Err("backend response exceeded safety limit".to_string());
+
+            // Return the connection to the pool only after the response body is
+            // completely drained and keep-alive remains permitted.
+            if !server_wants_close && !sender.is_closed() {
+                client.put_pooled(pool_key, sender);
             }
 
             Ok(HttpResponse {
@@ -692,5 +841,137 @@ mod tests {
             Some("not authorized".to_string())
         );
         assert_eq!(extract_json_error(b"plain text"), None);
+    }
+
+    #[tokio::test]
+    async fn async_http_client_reuses_connections_and_enforces_streaming_body_limit() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use http::{Request, Response, StatusCode};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as hyper_h1;
+        use hyper::service::service_fn;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        use crate::cert::gen_cert_pair_pem;
+        use crate::tls::{build_https_server_tls_config, build_pinned_client_tls_config};
+
+        let (cert_pem, key_pem) =
+            gen_cert_pair_pem("async-client-test", &["127.0.0.1".to_string()]).expect("cert");
+        let srv_tls = build_https_server_tls_config(&cert_pem, &key_pem).expect("server tls");
+        let acceptor = TlsAcceptor::from(srv_tls);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted_count = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted_count);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/huge" {
+                            let payload = vec![b'x'; MAX_BODY_BYTES + 1024];
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(payload)))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == "/close" {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(http::header::CONNECTION, "close")
+                                    .body(Full::new(Bytes::from_static(b"bye")))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper_h1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let cli_tls = build_pinned_client_tls_config(&cert_pem, None, Vec::new()).expect("cli tls");
+        let client = AsyncHttpClient::with_tls_config(cli_tls);
+
+        // Three consecutive keep-alive requests reuse a single TCP+TLS connection.
+        for _ in 0..3 {
+            let resp = client
+                .send(
+                    http::Method::GET,
+                    &format!("https://{addr}/ping"),
+                    None,
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .expect("ping");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+        assert_eq!(accepted_count.load(Ordering::SeqCst), 1);
+
+        // A response with Connection: close is not returned to the pool; next call reconnects.
+        let close_resp = client
+            .send(
+                http::Method::GET,
+                &format!("https://{addr}/close"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("close");
+        assert_eq!(close_resp.body, b"bye");
+        assert_eq!(accepted_count.load(Ordering::SeqCst), 1);
+
+        let after_close = client
+            .send(
+                http::Method::GET,
+                &format!("https://{addr}/ping"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("after close");
+        assert_eq!(after_close.body, b"ok");
+        assert_eq!(accepted_count.load(Ordering::SeqCst), 2);
+
+        // Oversized upstream body is rejected by streaming Limited check.
+        let err = client
+            .send(
+                http::Method::GET,
+                &format!("https://{addr}/huge"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect_err("oversized body must fail");
+        assert_eq!(err, "backend response exceeded safety limit");
+
+        srv_task.abort();
     }
 }
