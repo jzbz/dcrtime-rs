@@ -501,3 +501,52 @@ impl AnchorWallet for EmbeddedPurseWallet {
         let _ = self._loader.unload_wallet();
     }
 }
+
+impl Drop for EmbeddedPurseWallet {
+    fn drop(&mut self) {
+        AnchorWallet::close(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dcroxide_chaincfg::simnet_params;
+
+    use super::*;
+
+    #[test]
+    fn drop_cancels_sync_thread_and_releases_wallet_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wallet_dir = dir.path().join("wallet");
+        EmbeddedPurseWallet::init_wallet(simnet_params(), &wallet_dir, b"drop-test-pass", None)
+            .expect("init wallet");
+
+        let make_cfg = || EmbeddedWalletConfig {
+            params: simnet_params(),
+            wallet_dir: wallet_dir.clone(),
+            passphrase: Zeroizing::new(b"drop-test-pass".to_vec()),
+            account: 0,
+            min_confirmations: 1,
+            sync_mode: EmbeddedSyncMode::Spv {
+                persistent_peers: Vec::new(),
+            },
+        };
+
+        let wallet_weak = {
+            let w = EmbeddedPurseWallet::open(make_cfg()).expect("open 1");
+            Arc::downgrade(&w.wallet)
+            // Drop w WITHOUT calling close()!
+        };
+
+        assert!(
+            wallet_weak.upgrade().is_none(),
+            "dropping EmbeddedPurseWallet must cancel/join its sync thread and unload wallet"
+        );
+
+        // Because Drop joined the sync thread and unloaded wallet.redb, reopening
+        // the same wallet directory immediately must succeed without lock contention.
+        let w2 = EmbeddedPurseWallet::open(make_cfg())
+            .expect("reopening wallet.redb after Drop must succeed");
+        w2.close();
+    }
+}
