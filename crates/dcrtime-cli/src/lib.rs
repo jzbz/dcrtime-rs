@@ -1038,15 +1038,18 @@ fn build_base_url(host: &str, port: &str) -> String {
 }
 
 fn load_dcrtime_conf(opts: &mut DcrtimeArgs) -> Result<(), String> {
+    let explicit_config = opts.config_file.is_some();
     let path = opts
         .config_file
         .clone()
         .unwrap_or_else(|| app_data_dir("dcrtime", false).join("dcrtime.conf"));
-    if !path.is_file() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|err| format!("read config {}: {err}", path.display()))?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if !explicit_config && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(format!("read config {}: {err}", path.display())),
+    };
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
@@ -1428,5 +1431,26 @@ mod tests {
             err.contains("transaction"),
             "expected invalid transaction hash error, got {err}"
         );
+    }
+
+    #[test]
+    fn missing_explicit_configfile_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("sample.txt");
+        fs::write(&doc, b"config test").unwrap();
+        let missing = dir.path().join("missing-dcrtime.conf");
+
+        let mut out = Vec::new();
+        let err = run_dcrtime(
+            &[
+                "-C".to_string(),
+                missing.to_str().unwrap().to_string(),
+                "-t".to_string(),
+                doc.to_str().unwrap().to_string(),
+            ],
+            &mut out,
+        )
+        .expect_err("explicit missing -C config must fail instead of falling back to defaults");
+        assert!(err.contains("read config"), "{err}");
     }
 }
