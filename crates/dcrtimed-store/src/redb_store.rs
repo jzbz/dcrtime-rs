@@ -544,6 +544,12 @@ impl RedbBackend {
         &self.db
     }
 
+    pub(crate) fn read_lock(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn write_lock(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.lock
             .write()
@@ -1709,18 +1715,10 @@ impl Backend for RedbBackend {
     }
 
     fn dump(&self, writer: &mut dyn Write, verbose: bool) -> Result<(), StoreError> {
-        let _rguard = self
-            .lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.dump_to_writer(writer, verbose)
     }
 
     fn fsck(&self, options: &FsckOptions) -> Result<(), StoreError> {
-        let _wguard = self
-            .lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.run_fsck(options)
     }
 

@@ -132,6 +132,7 @@ impl RedbBackend {
     ///
     /// Returns [`StoreError`] on database or I/O error.
     pub fn dump_to_writer(&self, writer: &mut dyn Write, verbose: bool) -> Result<(), StoreError> {
+        let _rguard = self.read_lock();
         let rtx = self
             .db()
             .begin_read()

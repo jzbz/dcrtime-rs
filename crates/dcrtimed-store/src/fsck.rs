@@ -150,6 +150,7 @@ impl RedbBackend {
     /// Returns [`StoreError`] on unrecoverable corruption or failed on-chain
     /// anchor verification.
     pub fn run_fsck(&self, options: &FsckOptions) -> Result<(), StoreError> {
+        let _wguard = self.write_lock();
         let start = now_unix_secs();
         println!("=== FSCK started {}", format_unix_date_utc(start));
         println!("--- Phase 1: checking timestamp directories");
@@ -676,6 +677,7 @@ impl RedbBackend {
         &self,
         ts: i64,
     ) -> Result<(Vec<Digest>, Option<FlushRecord>), StoreError> {
+        let _rguard = self.read_lock();
         let (map, fr) = self.read_bucket_snapshot(ts)?;
         Ok((map.into_keys().collect(), fr))
     }
@@ -830,5 +832,74 @@ mod tests {
             vec![b1],
             "Phase 3 --fix must prune unflushed bucket {b2} after removing its sole duplicate digest"
         );
+    }
+
+    #[test]
+    fn public_admin_methods_respect_store_lock() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(RedbBackend::open(tmp.path(), RedbBackendConfig::default()).expect("open"));
+
+        // Hold the store write lock and verify run_fsck, dump_to_writer, and inspect_bucket block.
+        let wguard = store.write_lock();
+
+        let (tx_fsck, rx_fsck) = mpsc::channel();
+        let s1 = Arc::clone(&store);
+        let h1 = std::thread::spawn(move || {
+            let opts = FsckOptions {
+                offline: true,
+                ..FsckOptions::default()
+            };
+            s1.run_fsck(&opts).expect("run_fsck");
+            let _ = tx_fsck.send(());
+        });
+
+        let (tx_dump, rx_dump) = mpsc::channel();
+        let s2 = Arc::clone(&store);
+        let h2 = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            s2.dump_to_writer(&mut buf, false).expect("dump_to_writer");
+            let _ = tx_dump.send(());
+        });
+
+        let (tx_insp, rx_insp) = mpsc::channel();
+        let s3 = Arc::clone(&store);
+        let h3 = std::thread::spawn(move || {
+            let _ = s3.inspect_bucket(1_700_000_000).expect("inspect_bucket");
+            let _ = tx_insp.send(());
+        });
+
+        assert!(
+            rx_fsck.recv_timeout(Duration::from_millis(60)).is_err(),
+            "RedbBackend::run_fsck must block while store write lock is held"
+        );
+        assert!(
+            rx_dump.recv_timeout(Duration::from_millis(20)).is_err(),
+            "RedbBackend::dump_to_writer must block while store write lock is held"
+        );
+        assert!(
+            rx_insp.recv_timeout(Duration::from_millis(20)).is_err(),
+            "RedbBackend::inspect_bucket must block while store write lock is held"
+        );
+
+        drop(wguard);
+        h1.join().expect("join fsck");
+        h2.join().expect("join dump");
+        h3.join().expect("join inspect");
+
+        // Verify trait wrappers Backend::fsck and Backend::dump do not double-lock / deadlock.
+        use crate::Backend as _;
+        let mut buf = Vec::new();
+        store.dump(&mut buf, false).expect("Backend::dump");
+        store
+            .fsck(&FsckOptions {
+                offline: true,
+                ..FsckOptions::default()
+            })
+            .expect("Backend::fsck");
     }
 }
