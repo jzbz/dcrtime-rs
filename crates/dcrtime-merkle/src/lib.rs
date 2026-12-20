@@ -177,7 +177,10 @@ impl<'de> Deserialize<'de> for FlexibleDigest {
 
 /// Maximum flag byte length possible for a valid branch up to
 /// [`MAX_MERKLE_LEAVES`] leaves (`ceil((2 * MAX_MERKLE_LEAVES - 1) / 8)`).
-const MAX_FLAG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FLAG_BYTES: usize = ((MAX_MERKLE_LEAVES as usize)
+    .saturating_mul(2)
+    .saturating_sub(1))
+.div_ceil(8);
 /// Maximum base64 length encoding [`MAX_FLAG_BYTES`] bytes.
 const MAX_FLAG_BASE64_LEN: usize = MAX_FLAG_BYTES.div_ceil(3).saturating_mul(4);
 
@@ -1046,5 +1049,26 @@ mod tests {
         );
         let re_encoded = serde_json::to_string(&branch).expect("re-encode");
         assert_eq!(re_encoded, sample);
+    }
+
+    #[test]
+    fn max_flag_bytes_matches_documented_formula_and_rejects_oversized_flags() {
+        let expected = max_tree_nodes(MAX_MERKLE_LEAVES).div_ceil(8);
+        assert_eq!(
+            MAX_FLAG_BYTES, expected,
+            "MAX_FLAG_BYTES must equal ceil((2 * MAX_MERKLE_LEAVES - 1) / 8)"
+        );
+
+        let exact_b64 = BASE64_STD.encode(vec![0u8; expected]);
+        let ok_json = format!(r#"{{"NumLeaves":1,"Hashes":null,"Flags":"{exact_b64}"}}"#);
+        let parsed: Branch = serde_json::from_str(&ok_json).expect("exact limit must deserialize");
+        assert_eq!(parsed.flags.len(), expected);
+
+        let over_b64 = BASE64_STD.encode(vec![0u8; expected.saturating_add(1)]);
+        let bad_json = format!(r#"{{"NumLeaves":1,"Hashes":null,"Flags":"{over_b64}"}}"#);
+        assert!(
+            serde_json::from_str::<Branch>(&bad_json).is_err(),
+            "flags exceeding MAX_FLAG_BYTES must fail deserialization"
+        );
     }
 }
