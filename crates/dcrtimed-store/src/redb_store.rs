@@ -959,20 +959,8 @@ impl RedbBackend {
         flush_tbl: &redb::ReadOnlyTable<i64, &[u8]>,
         batch_cache: &mut HashMap<i64, FlushCacheEntry>,
         ts: i64,
-        need_tree: bool,
     ) -> Result<Option<FlushCacheEntry>, StoreError> {
-        if let Some((fr, tree_opt)) = batch_cache.get_mut(&ts) {
-            if need_tree && tree_opt.is_none() {
-                let built = MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new);
-                if let Some(ref mt) = built {
-                    let mut cache = self
-                        .flush_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.set_tree(ts, fr.root, Arc::clone(mt));
-                }
-                *tree_opt = built;
-            }
+        if let Some((fr, tree_opt)) = batch_cache.get(&ts) {
             return Ok(Some((Arc::clone(fr), tree_opt.as_ref().map(Arc::clone))));
         }
 
@@ -983,18 +971,7 @@ impl RedbBackend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.get(ts)
         };
-        if let Some((fr, mut tree_opt)) = cached {
-            if need_tree && tree_opt.is_none() {
-                let built = MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new);
-                if let Some(ref mt) = built {
-                    let mut cache = self
-                        .flush_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.set_tree(ts, fr.root, Arc::clone(mt));
-                }
-                tree_opt = built;
-            }
+        if let Some((fr, tree_opt)) = cached {
             batch_cache.insert(ts, (Arc::clone(&fr), tree_opt.as_ref().map(Arc::clone)));
             return Ok(Some((fr, tree_opt)));
         }
@@ -1009,20 +986,43 @@ impl RedbBackend {
             serde_json::from_slice::<FlushRecord>(raw.value())
                 .map_err(|err| StoreError::Internal(format!("decode flush_record: {err}")))?,
         );
-        let tree_opt = if need_tree {
-            MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new)
-        } else {
-            None
-        };
         {
             let mut cache = self
                 .flush_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.insert(ts, Arc::clone(&fr), tree_opt.as_ref().map(Arc::clone));
+            cache.insert(ts, Arc::clone(&fr), None);
         }
-        batch_cache.insert(ts, (Arc::clone(&fr), tree_opt.as_ref().map(Arc::clone)));
-        Ok(Some((fr, tree_opt)))
+        batch_cache.insert(ts, (Arc::clone(&fr), None));
+        Ok(Some((fr, None)))
+    }
+
+    /// Computes and caches the Merkle tree for a flushed bucket outside the
+    /// store read lock, then extracts the inclusion path for `digest`.
+    fn auth_path_from_batch_cache(
+        &self,
+        batch_cache: &mut HashMap<i64, FlushCacheEntry>,
+        ts: i64,
+        digest: &Digest,
+    ) -> Branch {
+        let Some((fr, tree_opt)) = batch_cache.get_mut(&ts) else {
+            return Branch::default();
+        };
+        if tree_opt.is_none() {
+            let built = MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new);
+            if let Some(ref mt) = built {
+                let mut cache = self
+                    .flush_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.set_tree(ts, fr.root, Arc::clone(mt));
+            }
+            *tree_opt = built;
+        }
+        tree_opt
+            .as_ref()
+            .map(|mt| mt.auth_path(digest))
+            .unwrap_or_default()
     }
 }
 
@@ -1048,8 +1048,9 @@ impl Backend for RedbBackend {
         }
 
         let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
-        let mut unique_results: Vec<(GetResult, Option<i64>)> =
+        let mut unique_results: Vec<(GetResult, Option<i64>, Option<i64>)> =
             Vec::with_capacity(unique_digests.len());
+        let mut batch_cache: HashMap<i64, FlushCacheEntry> = HashMap::new();
 
         // Phase 1: single redb read transaction under short store read lock.
         {
@@ -1080,9 +1081,6 @@ impl Backend for RedbBackend {
                 .open_table(BUCKET_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
 
-            let mut batch_cache: HashMap<i64, (Arc<FlushRecord>, Option<Arc<MerkleTree>>)> =
-                HashMap::new();
-
             for &digest in &unique_digests {
                 let mut res = GetResult {
                     digest,
@@ -1095,8 +1093,8 @@ impl Backend for RedbBackend {
                     .map_err(|err| StoreError::Internal(format!("get global_digest: {err}")))?
                 {
                     let dbts = v.value();
-                    let Some((fr, tree_opt)) =
-                        self.load_flush_record_cached(&flush_tbl, &mut batch_cache, dbts, true)?
+                    let Some((fr, _)) =
+                        self.load_flush_record_cached(&flush_tbl, &mut batch_cache, dbts)?
                     else {
                         return Err(StoreError::Internal(format!(
                             "missing flush record for flushed bucket {dbts}"
@@ -1106,10 +1104,6 @@ impl Backend for RedbBackend {
                     res.error_code = ERROR_OK;
                     res.tx = fr.tx;
                     res.merkle_root = fr.root;
-                    res.merkle_path = tree_opt
-                        .as_ref()
-                        .map(|mt| mt.auth_path(&digest))
-                        .unwrap_or_default();
                     res.timestamp = if fr.server_timestamp != 0 {
                         fr.server_timestamp
                     } else {
@@ -1124,7 +1118,7 @@ impl Backend for RedbBackend {
                     } else {
                         None
                     };
-                    unique_results.push((res, pending_bucket));
+                    unique_results.push((res, Some(dbts), pending_bucket));
                     continue;
                 }
 
@@ -1161,13 +1155,20 @@ impl Backend for RedbBackend {
                 } else {
                     res.error_code = ERROR_NOT_FOUND;
                 }
-                unique_results.push((res, None));
+                unique_results.push((res, None, None));
             }
         }
 
-        // Phase 2 (no store lock held): coalesce wallet confirmation checks.
+        // Phase 2 (no store lock held): build any missing Merkle trees/auth paths
+        // and coalesce wallet confirmation checks.
+        for (res, flushed_bucket, _) in &mut unique_results {
+            if let Some(dbts) = *flushed_bucket {
+                res.merkle_path =
+                    self.auth_path_from_batch_cache(&mut batch_cache, dbts, &res.digest);
+            }
+        }
         let resolved = self.resolve_confirming_buckets(&confirming_buckets)?;
-        for (res, pending_bucket) in &mut unique_results {
+        for (res, _, pending_bucket) in &mut unique_results {
             if let Some(dbts) = pending_bucket
                 && let Some(status) = resolved.get(dbts)
             {
@@ -1185,7 +1186,7 @@ impl Backend for RedbBackend {
 
         // Phase 3: restore caller order without cloning when all inputs are unique.
         if unique_results.len() == orig_map.len() {
-            Ok(unique_results.into_iter().map(|(r, _)| r).collect())
+            Ok(unique_results.into_iter().map(|(r, _, _)| r).collect())
         } else {
             let mut out = Vec::with_capacity(orig_map.len());
             for idx in orig_map {
@@ -1268,7 +1269,7 @@ impl Backend for RedbBackend {
                 }
 
                 if let Some((fr, _)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts, false)?
+                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts)?
                 {
                     res.error_code = ERROR_OK;
                     res.tx = fr.tx;
@@ -1345,7 +1346,8 @@ impl Backend for RedbBackend {
         }
 
         let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
-        let mut results: Vec<(GetResult, Option<i64>)> = Vec::with_capacity(target);
+        let mut results: Vec<(GetResult, Option<i64>, Option<i64>)> = Vec::with_capacity(target);
+        let mut batch_cache: HashMap<i64, FlushCacheEntry> = HashMap::new();
 
         // Phase 1: single redb read transaction under short store read lock.
         {
@@ -1367,9 +1369,6 @@ impl Backend for RedbBackend {
                 .open_table(BUCKET_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
 
-            let mut batch_cache: HashMap<i64, (Arc<FlushRecord>, Option<Arc<MerkleTree>>)> =
-                HashMap::new();
-
             for entry in buckets_tbl
                 .iter()
                 .map_err(|err| StoreError::Internal(format!("iter buckets: {err}")))?
@@ -1382,8 +1381,8 @@ impl Backend for RedbBackend {
                     entry.map_err(|err| StoreError::Internal(format!("read bucket: {err}")))?;
                 let ts = k.value();
 
-                if let Some((fr, tree_opt)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts, true)?
+                if let Some((fr, _)) =
+                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts)?
                 {
                     let pending_bucket = if fr.chain_timestamp == 0 && self.cfg.wallet.is_some() {
                         confirming_buckets.insert(ts, fr.tx);
@@ -1392,10 +1391,6 @@ impl Backend for RedbBackend {
                         None
                     };
                     for &digest in &fr.hashes {
-                        let merkle_path = tree_opt
-                            .as_ref()
-                            .map(|mt| mt.auth_path(&digest))
-                            .unwrap_or_default();
                         results.push((
                             GetResult {
                                 digest,
@@ -1407,8 +1402,9 @@ impl Backend for RedbBackend {
                                 flush_timestamp: fr.flush_timestamp,
                                 tx: fr.tx,
                                 merkle_root: fr.root,
-                                merkle_path,
+                                merkle_path: Branch::default(),
                             },
+                            Some(ts),
                             pending_bucket,
                         ));
                         if results.len() >= target {
@@ -1439,6 +1435,7 @@ impl Backend for RedbBackend {
                                 merkle_path: Branch::default(),
                             },
                             None,
+                            None,
                         ));
                         if results.len() >= target {
                             break;
@@ -1448,10 +1445,17 @@ impl Backend for RedbBackend {
             }
         }
 
-        // Phase 2 (no store lock held): coalesce wallet confirmation checks.
+        // Phase 2 (no store lock held): build any missing Merkle trees/auth paths
+        // and coalesce wallet confirmation checks.
+        for (res, flushed_bucket, _) in &mut results {
+            if let Some(ts) = *flushed_bucket {
+                res.merkle_path =
+                    self.auth_path_from_batch_cache(&mut batch_cache, ts, &res.digest);
+            }
+        }
         let resolved = self.resolve_confirming_buckets(&confirming_buckets)?;
         let mut out = Vec::with_capacity(results.len());
-        for (mut res, pending_bucket) in results {
+        for (mut res, _, pending_bucket) in results {
             if let Some(ts) = pending_bucket
                 && let Some(status) = resolved.get(&ts)
             {
@@ -1752,7 +1756,7 @@ impl Backend for RedbBackend {
                     continue;
                 }
                 if let Some((fr, _)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, b_ts, false)?
+                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, b_ts)?
                 {
                     found = Some((b_ts, fr));
                     break;
@@ -2837,6 +2841,64 @@ mod tests {
             wallet.lookup_calls.load(Ordering::SeqCst),
             calls_after_heal,
             "finalize_flush_record_if_needed must heal stale FlushCache entry when already finalized on disk"
+        );
+    }
+
+    #[test]
+    fn get_and_last_digests_build_and_cache_merkle_tree_outside_read_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let hashes = make_hashes(40, 16);
+        let (b0, _) = store.put(&hashes).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+
+        // Cold cache: get() builds and caches the MerkleTree outside self.lock.read().
+        let got = store.get(&hashes).expect("get cold");
+        for g in &got {
+            assert_eq!(g.error_code, ERROR_OK);
+            verify_digest_inclusion(&g.merkle_path, &g.digest, &g.merkle_root)
+                .expect("get proof valid");
+        }
+        assert!(
+            store
+                .flush_cache
+                .lock()
+                .unwrap()
+                .get(b0)
+                .and_then(|(_, t)| t)
+                .is_some(),
+            "MerkleTree must be cached after cold get()"
+        );
+
+        // Clear cache and verify last_digests() also builds and caches valid proofs outside lock.
+        store.flush_cache.lock().unwrap().clear();
+        let ld = store.last_digests(16).expect("last_digests cold");
+        assert_eq!(ld.len(), 16);
+        for item in &ld {
+            verify_digest_inclusion(&item.merkle_path, &item.digest, &item.merkle_root)
+                .expect("last_digests proof valid");
+        }
+        assert!(
+            store
+                .flush_cache
+                .lock()
+                .unwrap()
+                .get(b0)
+                .and_then(|(_, t)| t)
+                .is_some(),
+            "MerkleTree must be cached after cold last_digests()"
         );
     }
 }
