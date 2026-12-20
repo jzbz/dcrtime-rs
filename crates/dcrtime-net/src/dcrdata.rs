@@ -6,7 +6,9 @@
 //! `dcrdata` `/api/tx/{txid}/out` OP_RETURN anchor verifier matching upstream
 //! `util/dcrdata.go`.
 
-use dcrtime_api::{decode_hex, encode_hex_lower, extract_null_data_merkle_root_v0};
+use dcrtime_api::{
+    decode_hex, encode_hex_lower, extract_null_data_merkle_root_v0, is_valid_sha256_hex,
+};
 use dcrtime_merkle::Digest;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +53,9 @@ pub fn verify_dcrdata_anchor(
     txid: &str,
     expected_root: &Digest,
 ) -> Result<(), String> {
+    if !is_valid_sha256_hex(txid) || txid.bytes().all(|b| b == b'0') {
+        return Err(format!("invalid transaction hash: {txid}"));
+    }
     let base = if base_tx_url.ends_with('/') {
         base_tx_url.to_string()
     } else {
@@ -143,5 +148,47 @@ mod tests {
             verify_dcrdata_anchor(&client, &base_url, &"ab".repeat(32), &[0x99u8; 32]).is_err()
         );
         handle.join().expect("join");
+    }
+
+    #[test]
+    fn verify_dcrdata_anchor_rejects_non_hex_txid_without_connecting() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let _srv = std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                );
+            }
+        });
+
+        let client = SyncHttpClient::new(None, false).expect("client");
+        let base_url = format!("http://{addr}/api/tx/");
+        for bad in [
+            "../../other/endpoint?k=v#",
+            "not-a-txid",
+            "",
+            &"0".repeat(64),
+        ] {
+            let err = verify_dcrdata_anchor(&client, &base_url, bad, &[0x42u8; 32])
+                .expect_err("malformed txid must fail");
+            assert!(
+                err.contains("transaction") || err.contains("txid"),
+                "expected txid validation error for {bad:?}, got {err}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "malformed txid must be rejected before issuing HTTP requests"
+        );
     }
 }

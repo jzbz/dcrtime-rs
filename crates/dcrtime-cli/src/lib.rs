@@ -852,6 +852,12 @@ pub fn run_dcrtime_checker(args: &[String], out: &mut dyn Write) -> Result<(), S
     if matched.transaction.is_empty() || is_zero_hash_hex(&matched.transaction) {
         return Err("proof has no anchor transaction hash".to_string());
     }
+    if !is_valid_sha256_hex(&matched.transaction) {
+        return Err(format!(
+            "invalid anchor transaction hash in proof: {}",
+            matched.transaction
+        ));
+    }
 
     let expected_root = decode_sha256_hex(&matched.merkle_root)
         .map_err(|_| format!("invalid merkle root in proof: {}", matched.merkle_root))?;
@@ -1372,6 +1378,55 @@ mod tests {
             res3.is_err(),
             "-lastdigests must verify Merkle proofs before printing Proof OK, got stdout: {}",
             String::from_utf8_lossy(&out3)
+        );
+    }
+
+    #[test]
+    fn checker_rejects_malformed_txid_without_contacting_dcrdata() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("doc.txt");
+        fs::write(&doc, b"hello decred").unwrap();
+        let digest = sha256_path(doc.to_str().unwrap()).unwrap();
+        let tree = dcrtime_merkle::MerkleTree::from_leaves(&[digest]).unwrap();
+        let root_hex = encode_hex_lower(&tree.root());
+        let branch = tree.auth_path(&digest);
+
+        let proof_path = dir.path().join("proof.json");
+        let proof = v2::VerifyReply {
+            id: CLIENT_ID.to_string(),
+            digest: v2::VerifyDigest {
+                digest: encode_hex_lower(&digest),
+                server_timestamp: 1_700_000_000,
+                flush_timestamp: 1_700_000_000,
+                result: v2::RESULT_OK,
+                chain_information: v2::ChainInformation {
+                    chain_timestamp: 1_700_004_000,
+                    transaction: "../../evil/path?q=1#".to_string(),
+                    merkle_root: root_hex,
+                    merkle_path: branch,
+                    confirmations: Some(6),
+                    min_confirmations: 6,
+                },
+            },
+            timestamp: v2::VerifyTimestamp::default(),
+        };
+        fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+
+        let mut out = Vec::new();
+        let err = run_dcrtime_checker(
+            &[
+                "-f".to_string(),
+                doc.to_str().unwrap().to_string(),
+                "-p".to_string(),
+                proof_path.to_str().unwrap().to_string(),
+                "-offline".to_string(),
+            ],
+            &mut out,
+        )
+        .expect_err("checker must reject path-traversal txid even offline");
+        assert!(
+            err.contains("transaction"),
+            "expected invalid transaction hash error, got {err}"
         );
     }
 }
