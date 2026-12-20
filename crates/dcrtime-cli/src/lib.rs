@@ -141,7 +141,7 @@ pub fn run_dcrtime(args: &[String], out: &mut dyn Write) -> Result<(), String> {
             return Err("no files or digests provided".to_string());
         }
         for arg in &opts.positional {
-            let d = if opts.digest_mode {
+            let d = if opts.digest_mode && !opts.file_mode {
                 let raw = decode_sha256_hex(arg.trim())
                     .map_err(|_| format!("invalid SHA-256 digest: {arg}"))?;
                 encode_hex_lower(&raw)
@@ -451,7 +451,9 @@ fn cmd_verify(
     let mut timestamps: Vec<i64> = Vec::new();
 
     for arg in &opts.positional {
-        if opts.digest_mode && !opts.file_mode {
+        if opts.file_mode {
+            digests.push((encode_hex_lower(&sha256_path(arg)?), arg.clone()));
+        } else if opts.digest_mode {
             let trimmed = arg.trim();
             if is_valid_timestamp_str(trimmed) {
                 let ts = trimmed
@@ -1452,5 +1454,56 @@ mod tests {
         )
         .expect_err("explicit missing -C config must fail instead of falling back to defaults");
         assert!(err.contains("read config"), "{err}");
+    }
+
+    #[test]
+    fn verify_and_trial_respect_file_mode_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = serde_json::to_string(&v2::VerifyReply {
+            id: CLIENT_ID.to_string(),
+            digest: v2::VerifyDigest::default(),
+            timestamp: v2::VerifyTimestamp {
+                server_timestamp: 1_700_000_000,
+                result: v2::RESULT_OK,
+                ..v2::VerifyTimestamp::default()
+            },
+        })
+        .unwrap();
+        let (url, _h) = serve_single_json_response(reply);
+
+        // With -file, a missing filename that looks like a 10-digit timestamp must fail
+        // locally as a missing file instead of querying that timestamp on the server.
+        let mut out = Vec::new();
+        assert!(!Path::new("1700000000").exists());
+        let err = run_dcrtime(
+            &[
+                "-h".to_string(),
+                url,
+                "-v".to_string(),
+                "-file".to_string(),
+                "1700000000".to_string(),
+            ],
+            &mut out,
+        )
+        .expect_err("dcrtime -v -file must fail on nonexistent 10-digit filename");
+        assert!(
+            err.contains("open") || err.contains("1700000000"),
+            "expected file-open error, got {err}"
+        );
+
+        // Trial mode with both -digest and -file must treat arg as a file (matching cmd_timestamp).
+        let doc = dir.path().join("f.txt");
+        fs::write(&doc, b"trial file mode").unwrap();
+        let mut out_t = Vec::new();
+        run_dcrtime(
+            &[
+                "-t".to_string(),
+                "-digest".to_string(),
+                "-file".to_string(),
+                doc.to_str().unwrap().to_string(),
+            ],
+            &mut out_t,
+        )
+        .expect("trial mode with -digest -file must hash file");
     }
 }
