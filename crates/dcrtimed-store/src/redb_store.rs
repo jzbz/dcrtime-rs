@@ -1795,7 +1795,9 @@ impl Backend for RedbBackend {
                 self.log_error(&format!("{}: Confirmations = -1", fr.tx));
                 return Err(StoreError::Internal("invalid confirmations".to_string()));
             }
-            out.block_hash = info.block_hash.to_string();
+            if info.block_hash != Hash::default() {
+                out.block_hash = info.block_hash.to_string();
+            }
             out.block_height = info.block_height;
             if fr.chain_timestamp == 0 && info.confirmations >= self.cfg.confirmations {
                 self.finalize_flush_record_if_needed(flushed_ts, fr.tx, info.timestamp)?;
@@ -2993,5 +2995,54 @@ mod tests {
             .expect("last_digests must succeed on --notx bucket with wallet attached");
         assert_eq!(ld.len(), 1);
         assert_eq!(ld[0].tx, Hash::default());
+    }
+
+    #[test]
+    fn last_anchor_leaves_block_hash_empty_when_unmined() {
+        struct UnminedWallet;
+
+        impl AnchorWallet for UnminedWallet {
+            fn construct_and_publish(&self, _merkle_root: Digest) -> Result<Hash, String> {
+                Ok(Hash::new(&[0x55; 32]).unwrap())
+            }
+            fn lookup_tx(&self, _tx: Hash) -> Result<TxLookupResult, String> {
+                Ok(TxLookupResult {
+                    confirmations: 0,
+                    timestamp: 0,
+                    block_hash: Hash::default(),
+                    block_height: 0,
+                })
+            }
+            fn get_balance(&self) -> Result<dcrtimed_wallet::WalletBalance, String> {
+                Ok(dcrtimed_wallet::WalletBalance::default())
+            }
+            fn close(&self) {}
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                wallet: Some(Arc::new(UnminedWallet)),
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let d = make_hashes(60, 1)[0];
+        store.put(&[d]).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+
+        let anchor = store.last_anchor().expect("last_anchor");
+        assert_eq!(anchor.tx, Hash::new(&[0x55; 32]).unwrap());
+        assert_eq!(anchor.block_height, 0);
+        assert_eq!(
+            anchor.block_hash, "",
+            "unmined transaction must report empty block_hash rather than 64 zeros"
+        );
     }
 }
