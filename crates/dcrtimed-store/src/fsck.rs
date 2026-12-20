@@ -587,18 +587,55 @@ impl RedbBackend {
                     .db()
                     .begin_write()
                     .map_err(|err| StoreError::Internal(format!("begin write: {err}")))?;
-                {
+                let pruned_empty = {
                     let mut bd_tbl = wtx.open_table(BUCKET_DIGESTS).map_err(|err| {
                         StoreError::Internal(format!("open bucket_digests: {err}"))
                     })?;
+                    let flush_tbl = wtx.open_table(FLUSH_RECORDS).map_err(|err| {
+                        StoreError::Internal(format!("open flush_records: {err}"))
+                    })?;
+                    let mut buckets_tbl = wtx
+                        .open_table(BUCKETS)
+                        .map_err(|err| StoreError::Internal(format!("open buckets: {err}")))?;
                     for h in &to_delete {
                         bd_tbl.remove((ts, h)).map_err(|err| {
                             StoreError::Internal(format!("delete duplicate digest: {err}"))
                         })?;
                     }
-                }
+                    let has_flush = flush_tbl
+                        .get(ts)
+                        .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
+                        .is_some();
+                    let still_has_digest = bd_tbl
+                        .range((ts, &[0u8; 32])..=(ts, &[0xffu8; 32]))
+                        .map_err(|err| {
+                            StoreError::Internal(format!("check remaining digests: {err}"))
+                        })?
+                        .next()
+                        .is_some();
+                    if !has_flush && !still_has_digest {
+                        buckets_tbl.remove(ts).map_err(|err| {
+                            StoreError::Internal(format!("remove empty bucket: {err}"))
+                        })?;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 wtx.commit()
                     .map_err(|err| StoreError::Internal(format!("commit dup fix: {err}")))?;
+                if pruned_empty {
+                    write_journal(
+                        options.file.as_deref(),
+                        FILESYSTEM_ACTION_DELETE_TIMESTAMP,
+                        &FilesystemDeleteTimestamp {
+                            version: FILESYSTEM_ACTION_VERSION,
+                            timestamp: ts,
+                            directory: dir.clone(),
+                        },
+                    )?;
+                    println!("   *** FIXING removing empty timestamp: {dir} ({ts})");
+                }
             }
 
             if options.verbose || options.print_hashes {
@@ -751,5 +788,47 @@ impl RedbBackend {
             .map_err(|err| StoreError::Internal(format!("commit unflush: {err}")))?;
         self.note_bucket_unflushed(ts, &tx_hash, reset_only);
         Ok(action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redb_store::RedbBackendConfig;
+
+    #[test]
+    fn fsck_phase3_fix_prunes_bucket_emptied_by_duplicate_removal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RedbBackend::open(tmp.path(), RedbBackendConfig::default()).expect("open");
+
+        let b1 = 1_700_000_000i64;
+        let b2 = 1_700_003_600i64;
+        let dup = [0x33u8; 32];
+
+        // Inject duplicate digest into two unflushed buckets where b2 holds only the duplicate.
+        let wtx = store.db().begin_write().expect("begin write");
+        {
+            let mut buckets = wtx.open_table(BUCKETS).expect("open buckets");
+            let mut bd = wtx.open_table(BUCKET_DIGESTS).expect("open bucket_digests");
+            buckets.insert(b1, ()).unwrap();
+            buckets.insert(b2, ()).unwrap();
+            bd.insert((b1, &dup), b1).unwrap();
+            bd.insert((b2, &dup), b2).unwrap();
+        }
+        wtx.commit().expect("commit setup");
+
+        let opts = FsckOptions {
+            fix: true,
+            offline: true,
+            ..FsckOptions::default()
+        };
+        store.run_fsck(&opts).expect("fsck --fix");
+
+        let remaining = store.list_buckets_asc().expect("list buckets");
+        assert_eq!(
+            remaining,
+            vec![b1],
+            "Phase 3 --fix must prune unflushed bucket {b2} after removing its sole duplicate digest"
+        );
     }
 }
