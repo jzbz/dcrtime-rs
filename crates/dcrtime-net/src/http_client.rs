@@ -246,7 +246,7 @@ impl SyncHttpClient {
         extra_headers: &[(&str, &str)],
     ) -> Result<HttpResponse, String> {
         let parsed = parse_url(url)?;
-        let req_bytes = build_http1_request(method, &parsed, content_type, body, extra_headers);
+        let req_bytes = build_http1_request(method, &parsed, content_type, body, extra_headers)?;
 
         if parsed.is_https {
             let mut tls = self.connect_tls(&parsed)?;
@@ -342,13 +342,49 @@ fn complete_sync_tls(
     Ok(StreamOwned::new(conn, stream))
 }
 
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~'
+                | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_valid_header_value(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
 fn build_http1_request(
     method: &str,
     parsed: &ParsedUrl,
     content_type: Option<&str>,
     body: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    if !is_http_token(method) {
+        return Err("invalid HTTP method".to_string());
+    }
+    if let Some(ct) = content_type
+        && !is_valid_header_value(ct)
+    {
+        return Err("invalid Content-Type header value".to_string());
+    }
+    for &(k, v) in extra_headers {
+        if k.is_empty() && v.is_empty() {
+            continue;
+        }
+        if !is_http_token(k) {
+            return Err("invalid HTTP header name".to_string());
+        }
+        if !is_valid_header_value(v) {
+            return Err("invalid HTTP header value".to_string());
+        }
+    }
+
     let mut req = format!(
         "{method} {} HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -372,7 +408,7 @@ fn build_http1_request(
         }
     }
     req.push_str("\r\n");
-    req.into_bytes()
+    Ok(req.into_bytes())
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -973,5 +1009,58 @@ mod tests {
         assert_eq!(err, "backend response exceeded safety limit");
 
         srv_task.abort();
+    }
+
+    #[test]
+    fn sync_http_client_rejects_crlf_injection_in_method_and_headers() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        listener.set_nonblocking(false).unwrap();
+
+        let _srv = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = s.flush();
+            }
+        });
+
+        let client = SyncHttpClient::new(None, false).unwrap();
+        let url = format!("http://{addr}/test");
+
+        type Case<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, &'a str)]);
+        let cases: &[Case<'_>] = &[
+            ("GET /evil HTTP/1.1\r\nX-Injected: 1", None, &[]),
+            ("", None, &[]),
+            ("POST", Some("application/json\r\nX-Injected: 1"), &[]),
+            ("GET", None, &[("X-Bad\r\nHeader", "ok")]),
+            ("GET", None, &[("X-Bad:Name", "ok")]),
+            ("GET", None, &[("X-Ok", "val\r\nX-Injected: 1")]),
+            ("GET", None, &[("X-Ok", "val\0nul")]),
+        ];
+
+        for &(method, ct, headers) in cases {
+            let res = client.request(method, &url, ct, None, headers);
+            assert!(
+                res.is_err(),
+                "expected CRLF/invalid HTTP component to be rejected for method={method:?}, ct={ct:?}, headers={headers:?}, got {res:?}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "rejected requests must never open a TCP connection"
+        );
     }
 }
