@@ -173,6 +173,19 @@ impl FlushCache {
         if count > MAX_CACHED_DIGESTS {
             return;
         }
+        if let Some(existing) = self.entries.get_mut(&ts)
+            && existing.fr.tx == fr.tx
+            && existing.fr.root == fr.root
+            && existing.fr.chain_timestamp != 0
+            && fr.chain_timestamp == 0
+        {
+            if existing.tree.is_none() && tree.is_some() {
+                existing.tree = tree;
+            }
+            self.clock = self.clock.saturating_add(1);
+            existing.last_used = self.clock;
+            return;
+        }
         self.remove(ts);
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_CACHED_BUCKETS
@@ -436,7 +449,6 @@ enum BucketConfirmStatus {
 /// Pure-Rust ACID `redb` timestamp store backend.
 pub struct RedbBackend {
     lock: RwLock<()>,
-    lazy_write_lock: Mutex<()>,
     unflushed_buckets: RwLock<BTreeSet<i64>>,
     bucket_counts: Mutex<HashMap<i64, usize>>,
     flush_cache: Mutex<FlushCache>,
@@ -455,7 +467,6 @@ impl RedbBackend {
         let unflushed = load_unflushed_buckets(&db)?;
         Ok(Self {
             lock: RwLock::new(()),
-            lazy_write_lock: Mutex::new(()),
             unflushed_buckets: RwLock::new(unflushed),
             bucket_counts: Mutex::new(HashMap::new()),
             flush_cache: Mutex::new(FlushCache::default()),
@@ -859,13 +870,9 @@ impl RedbBackend {
         expected_tx: Hash,
         chain_timestamp: i64,
     ) -> Result<(), StoreError> {
-        let _rguard = self
+        let _wguard = self
             .lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _lw = self
-            .lazy_write_lock
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let wtx = self
@@ -873,6 +880,7 @@ impl RedbBackend {
             .begin_write()
             .map_err(|err| StoreError::Internal(format!("begin lazy_flush write: {err}")))?;
         let mut persisted = false;
+        let mut final_chain_ts: Option<i64> = None;
         {
             let mut flush_tbl = wtx
                 .open_table(FLUSH_RECORDS)
@@ -884,28 +892,35 @@ impl RedbBackend {
             if let Some(raw) = existing_raw {
                 let mut fr: FlushRecord = serde_json::from_slice(&raw)
                     .map_err(|err| StoreError::Internal(format!("decode flush_record: {err}")))?;
-                if fr.tx == expected_tx && fr.chain_timestamp == 0 {
-                    fr.chain_timestamp = chain_timestamp;
-                    let payload = serde_json::to_vec(&fr).map_err(|err| {
-                        StoreError::Internal(format!("encode flush record: {err}"))
-                    })?;
-                    flush_tbl.insert(dbts, payload.as_slice()).map_err(|err| {
-                        StoreError::Internal(format!("update flush_record: {err}"))
-                    })?;
-                    persisted = true;
+                if fr.tx == expected_tx {
+                    if fr.chain_timestamp == 0 {
+                        fr.chain_timestamp = chain_timestamp;
+                        let payload = serde_json::to_vec(&fr).map_err(|err| {
+                            StoreError::Internal(format!("encode flush record: {err}"))
+                        })?;
+                        flush_tbl.insert(dbts, payload.as_slice()).map_err(|err| {
+                            StoreError::Internal(format!("update flush_record: {err}"))
+                        })?;
+                        persisted = true;
+                        final_chain_ts = Some(chain_timestamp);
+                    } else {
+                        final_chain_ts = Some(fr.chain_timestamp);
+                    }
                 }
             }
         }
         if persisted {
             wtx.commit()
                 .map_err(|err| StoreError::Internal(format!("commit lazy_flush write: {err}")))?;
-            {
-                let mut cache = self
-                    .flush_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.update_chain_timestamp(dbts, expected_tx, chain_timestamp);
-            }
+        }
+        if let Some(ts_val) = final_chain_ts {
+            let mut cache = self
+                .flush_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.update_chain_timestamp(dbts, expected_tx, ts_val);
+        }
+        if persisted {
             self.log_info(&format!(
                 "Flushed anchor timestamp: {expected_tx} {chain_timestamp}"
             ));
@@ -2718,5 +2733,110 @@ mod tests {
         assert_eq!(got[0].error_code, ERROR_NOT_FOUND);
         let (_, r_later) = store.put(&[h[1]]).expect("put h[1] in next hour");
         assert_eq!(r_later[0].error_code, ERROR_OK);
+    }
+
+    #[test]
+    fn flush_cache_resists_stale_overwrite_and_heals_on_finalize() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingMockWallet {
+            inner: MockWallet,
+            lookup_calls: AtomicUsize,
+        }
+
+        impl AnchorWallet for CountingMockWallet {
+            fn construct_and_publish(&self, merkle_root: Digest) -> Result<Hash, String> {
+                self.inner.construct_and_publish(merkle_root)
+            }
+            fn lookup_tx(&self, tx: Hash) -> Result<TxLookupResult, String> {
+                self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.lookup_tx(tx)
+            }
+            fn get_balance(&self) -> Result<dcrtimed_wallet::WalletBalance, String> {
+                self.inner.get_balance()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let inner_wallet = MockWallet::new();
+        inner_wallet.confirmations.store(6, Ordering::SeqCst);
+        let wallet = Arc::new(CountingMockWallet {
+            inner: inner_wallet,
+            lookup_calls: AtomicUsize::new(0),
+        });
+
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                confirmations: 6,
+                wallet: Some(Arc::clone(&wallet) as Arc<dyn AnchorWallet>),
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                tx_lookup_cache_ttl: Duration::ZERO,
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let d = make_hashes(30, 1)[0];
+        let (b0, _) = store.put(&[d]).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+
+        // Capture the unfinalized FlushRecord snapshot before finalization.
+        let rtx = store.db().begin_read().expect("begin_read");
+        let ftbl = rtx.open_table(FLUSH_RECORDS).expect("open flush_records");
+        let stale_fr: FlushRecord =
+            serde_json::from_slice(ftbl.get(b0).unwrap().unwrap().value()).unwrap();
+        assert_eq!(stale_fr.chain_timestamp, 0);
+        drop(ftbl);
+        drop(rtx);
+
+        // First get() finalizes b0 on disk and populates FlushCache with chain_timestamp != 0.
+        let r1 = store.get(&[d]).expect("get 1");
+        assert_eq!(r1[0].anchored_timestamp, 1_700_005_000);
+        assert_eq!(wallet.lookup_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate a concurrent cold-cache reader finishing after finalization and calling
+        // FlushCache::insert with its stale chain_timestamp == 0 snapshot.
+        {
+            let mut cache = store.flush_cache.lock().unwrap();
+            cache.insert(b0, Arc::new(stale_fr.clone()), None);
+        }
+
+        // Cache must not have been downgraded to chain_timestamp == 0; even after tx_lookup
+        // cache eviction, subsequent get() must use the finalized FlushCache without calling wallet.
+        store.tx_lookup.evict(&stale_fr.tx);
+        let r2 = store.get(&[d]).expect("get 2");
+        assert_eq!(r2[0].anchored_timestamp, 1_700_005_000);
+        assert_eq!(
+            wallet.lookup_calls.load(Ordering::SeqCst),
+            1,
+            "stale unfinalized FlushCache::insert must not overwrite finalized cache entry"
+        );
+
+        // Even if the cache entry were forcibly replaced with a stale unfinalized record,
+        // finalize_flush_record_if_needed must heal FlushCache so later reads stop querying wallet.
+        {
+            let mut cache = store.flush_cache.lock().unwrap();
+            cache.remove(b0);
+            cache.insert(b0, Arc::new(stale_fr.clone()), None);
+        }
+        store.tx_lookup.evict(&stale_fr.tx);
+        let r3 = store.get(&[d]).expect("get 3 heals cache");
+        assert_eq!(r3[0].anchored_timestamp, 1_700_005_000);
+        let calls_after_heal = wallet.lookup_calls.load(Ordering::SeqCst);
+        store.tx_lookup.evict(&stale_fr.tx);
+        let r4 = store.get(&[d]).expect("get 4 uses healed cache");
+        assert_eq!(r4[0].anchored_timestamp, 1_700_005_000);
+        assert_eq!(
+            wallet.lookup_calls.load(Ordering::SeqCst),
+            calls_after_heal,
+            "finalize_flush_record_if_needed must heal stale FlushCache entry when already finalized on disk"
+        );
     }
 }
