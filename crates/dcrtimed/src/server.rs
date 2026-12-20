@@ -859,6 +859,9 @@ async fn handle_proxy_request(
         }
         // API v2 single-digest form endpoints (Bug #2 fix: preserve method + URL-encode id/digest/timestamp)
         v2::TIMESTAMP_ROUTE => {
+            if method != Method::GET && method != Method::POST {
+                return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest"]) {
                 Ok(p) => p,
                 Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
@@ -892,6 +895,9 @@ async fn handle_proxy_request(
             }
         }
         v2::VERIFY_ROUTE => {
+            if method != Method::GET && method != Method::POST {
+                return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest", "timestamp"]) {
                 Ok(p) => p,
                 Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
@@ -2509,5 +2515,85 @@ mod tests {
 
         drop(_held);
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_unsupported_http_methods_on_v2_form_routes() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let proxy_dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            RedbBackend::open(&store_dir.path().join("data"), RedbBackendConfig::default())
+                .unwrap(),
+        );
+        let store_srv = DcrtimedServer::start(
+            test_config(store_dir.path(), None, None),
+            Logger::silent(),
+            Some(Arc::clone(&backend) as Arc<dyn Backend>),
+        )
+        .await
+        .expect("start store");
+        let store_addr = store_srv.addrs()[0];
+
+        let proxy_srv = DcrtimedServer::start(
+            test_config(
+                proxy_dir.path(),
+                Some(store_addr.to_string()),
+                Some(store_dir.path().join("https.cert")),
+            ),
+            Logger::silent(),
+            None,
+        )
+        .await
+        .expect("start proxy");
+        let proxy_addr = proxy_srv.addrs()[0];
+        let proxy_ca = fs::read(proxy_dir.path().join("https.cert")).unwrap();
+
+        let digest_hex = encode_hex_lower(&[0x55u8; 32]);
+        let d_clone = digest_hex.clone();
+        tokio::task::spawn_blocking(move || {
+            let client = SyncHttpClient::new(Some(&proxy_ca), false).unwrap();
+            let base = format!("https://{proxy_addr}");
+
+            for method in ["DELETE", "PUT", "PATCH"] {
+                let ts_resp = client
+                    .request(
+                        method,
+                        &format!("{base}/v2/timestamp?digest={d_clone}"),
+                        None,
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    ts_resp.status, 405,
+                    "{method} /v2/timestamp through proxy must return 405, got {}",
+                    ts_resp.status
+                );
+
+                let vf_resp = client
+                    .request(
+                        method,
+                        &format!("{base}/v2/verify?digest={d_clone}"),
+                        None,
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    vf_resp.status, 405,
+                    "{method} /v2/verify through proxy must return 405, got {}",
+                    vf_resp.status
+                );
+            }
+        })
+        .await
+        .unwrap();
+
+        // Confirm the rejected DELETE/PUT/PATCH calls did not mutate the store.
+        let got = backend.get(&[[0x55u8; 32]]).unwrap();
+        assert_eq!(got[0].error_code, ERROR_NOT_FOUND);
+
+        proxy_srv.shutdown().await;
+        store_srv.shutdown().await;
     }
 }
