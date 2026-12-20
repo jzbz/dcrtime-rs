@@ -1029,11 +1029,17 @@ fn build_base_url(host: &str, port: &str) -> String {
     if h.starts_with("https://") || h.starts_with("http://") {
         return h.trim_end_matches('/').to_string();
     }
-    if h.contains(':') && !h.starts_with('[') {
-        // Already includes port (e.g. "127.0.0.1:49152")
-        return format!("https://{h}");
+    if h.starts_with('[') {
+        if h.contains("]:") {
+            return format!("https://{h}");
+        }
+        return format!("https://{h}:{port}");
     }
-    if h.starts_with('[') && h.contains("]:") {
+    if h.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("https://[{h}]:{port}");
+    }
+    if h.contains(':') {
+        // Already includes port (e.g. "127.0.0.1:49152")
         return format!("https://{h}");
     }
     format!("https://{h}:{port}")
@@ -1505,5 +1511,27 @@ mod tests {
             &mut out_t,
         )
         .expect("trial mode with -digest -file must hash file");
+    }
+
+    #[test]
+    fn build_base_url_brackets_bare_ipv6_literals_and_preserves_port() {
+        assert_eq!(build_base_url("::1", "49152"), "https://[::1]:49152");
+        assert_eq!(
+            build_base_url("2001:db8::1", "59152"),
+            "https://[2001:db8::1]:59152"
+        );
+        assert_eq!(build_base_url("[::1]", "49152"), "https://[::1]:49152");
+        assert_eq!(
+            build_base_url("[::1]:59152", "49152"),
+            "https://[::1]:59152"
+        );
+        assert_eq!(
+            build_base_url("127.0.0.1:59152", "49152"),
+            "https://127.0.0.1:59152"
+        );
+        assert_eq!(
+            build_base_url("time.decred.org", "49152"),
+            "https://time.decred.org:49152"
+        );
     }
 }
