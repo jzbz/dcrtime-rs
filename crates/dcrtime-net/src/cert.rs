@@ -55,6 +55,7 @@ impl CertEnv for OsCertEnv {
     fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8> {
         match curve {
             Curve::P256 => Self::random_bytes(32),
+            Curve::P384 => Self::random_bytes(48),
             Curve::P521 => Self::random_bytes(66),
         }
     }

@@ -44,6 +44,10 @@ reason = "only `pure` keeps blake3's C and assembly out of a build"
 crate = "syn:2"
 reason = "the ecosystem is mid-migration to syn 3: serde_derive is on 3, while curve25519-dalek-derive still pins 2"
 
+[[bans.skip]]
+crate = "windows-link:0.2"
+reason = "the ecosystem is mid-migration to windows-link 0.101: tokio 1.55 uses 0.101, while mio, socket2, rustix, and tempfile still depend on 0.2"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
