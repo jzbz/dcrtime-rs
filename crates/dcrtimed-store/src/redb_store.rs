@@ -15,12 +15,17 @@ use dcroxide_chainhash::Hash;
 use dcrtime_api::format_bucket_dir;
 use dcrtime_merkle::{Branch, Digest, MAX_MERKLE_LEAVES, MerkleTree};
 use dcrtimed_wallet::{AnchorWallet, TxLookupResult};
-use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use redb::{
+    Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _,
+    TableDefinition,
+};
 
 use crate::{
     Backend, DEFAULT_BUCKET_DURATION_SECS, DEFAULT_FLUSH_OFFSET_SECS, ERROR_EXISTS,
-    ERROR_NOT_ALLOWED, ERROR_NOT_FOUND, ERROR_OK, FlushRecord, FsckOptions, GetBalanceResult,
-    GetResult, LastAnchorResult, PutResult, StoreError, TimestampResult, resolve_db_file,
+    ERROR_NOT_ALLOWED, ERROR_NOT_FOUND, ERROR_OK, FinalizeFlushOutcome, FlushRecord, FsckOptions,
+    GetBalanceResult, GetResult, LastAnchorResult, PutResult, StoreError, TimestampResult,
+    decode_flush_record, encode_flush_record, finalize_flush_record_bytes,
+    peek_flush_record_digest_count, resolve_db_file,
 };
 
 /// Default TTL for caching unconfirmed/confirming wallet transaction lookups.
@@ -31,7 +36,7 @@ pub const DEFAULT_TX_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_BUCKET_DIGESTS: usize = MAX_MERKLE_LEAVES as usize;
 
 const MAX_CACHED_BUCKETS: usize = 32;
-const MAX_CACHED_DIGESTS: usize = 250_000;
+const MAX_CACHED_DIGESTS: usize = DEFAULT_MAX_BUCKET_DIGESTS;
 const MAX_TX_LOOKUP_CACHE_ENTRIES: usize = 256;
 const MAX_ERROR_CACHE_TTL: Duration = Duration::from_secs(2);
 
@@ -40,11 +45,15 @@ pub(crate) const BUCKETS: TableDefinition<i64, ()> = TableDefinition::new("bucke
 /// All digests per bucket (`(bucket_ts, digest) -> received_ts`).
 pub(crate) const BUCKET_DIGESTS: TableDefinition<(i64, &[u8; 32]), i64> =
     TableDefinition::new("bucket_digests");
-/// JSON-encoded [`FlushRecord`] per flushed bucket (`bucket_ts -> json_bytes`).
+/// Compact binary v1 (or legacy JSON) encoded [`FlushRecord`] per flushed bucket.
 pub(crate) const FLUSH_RECORDS: TableDefinition<i64, &[u8]> = TableDefinition::new("flush_records");
 /// Global reverse index of flushed digests (`digest -> bucket_ts`).
 pub(crate) const GLOBAL_DIGESTS: TableDefinition<&[u8; 32], i64> =
     TableDefinition::new("global_digests");
+/// Reverse index of unflushed digests (`digest -> bucket_ts`) for O(1) duplicate
+/// and pending-digest lookups regardless of unflushed bucket backlog.
+pub(crate) const UNFLUSHED_DIGESTS: TableDefinition<&[u8; 32], i64> =
+    TableDefinition::new("unflushed_digests");
 
 /// Injectable clock returning current UTC UNIX seconds.
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -320,6 +329,10 @@ impl Drop for TxInFlightCleanup<'_> {
 }
 
 impl TxLookupCoalescer {
+    fn is_valid_outcome(outcome: &Result<TxLookupResult, String>) -> bool {
+        matches!(outcome, Ok(info) if info.confirmations >= 0)
+    }
+
     fn lookup(
         &self,
         wallet: &dyn AnchorWallet,
@@ -336,9 +349,10 @@ impl TxLookupCoalescer {
                 let fresh = if entry.finalized {
                     true
                 } else {
-                    let effective_ttl = match entry.outcome {
-                        Ok(_) => ttl,
-                        Err(_) => ttl.min(MAX_ERROR_CACHE_TTL),
+                    let effective_ttl = if Self::is_valid_outcome(&entry.outcome) {
+                        ttl
+                    } else {
+                        ttl.min(MAX_ERROR_CACHE_TTL)
                     };
                     !effective_ttl.is_zero() && entry.fetched_at.elapsed() < effective_ttl
                 };
@@ -370,11 +384,15 @@ impl TxLookupCoalescer {
         };
 
         let outcome = wallet.lookup_tx(tx);
-        let finalized = matches!(&outcome, Ok(info) if info.confirmations >= min_confirmations);
+        let finalized = matches!(
+            &outcome,
+            Ok(info) if info.confirmations >= 0 && info.confirmations >= min_confirmations
+        );
         let should_cache = finalized
-            || match &outcome {
-                Ok(_) => !ttl.is_zero(),
-                Err(_) => !ttl.min(MAX_ERROR_CACHE_TTL).is_zero(),
+            || if Self::is_valid_outcome(&outcome) {
+                !ttl.is_zero()
+            } else {
+                !ttl.min(MAX_ERROR_CACHE_TTL).is_zero()
             };
 
         {
@@ -465,6 +483,7 @@ impl RedbBackend {
     fn from_db(db: Database, cfg: RedbBackendConfig) -> Result<Self, StoreError> {
         init_tables(&db)?;
         let unflushed = load_unflushed_buckets(&db)?;
+        backfill_unflushed_digests_if_needed(&db, &unflushed)?;
         Ok(Self {
             lock: RwLock::new(()),
             unflushed_buckets: RwLock::new(unflushed),
@@ -560,6 +579,7 @@ impl RedbBackend {
     /// database mutations (`fsck`, `restore`).
     pub(crate) fn sync_indexes_and_caches(&self) -> Result<(), StoreError> {
         let fresh = load_unflushed_buckets(&self.db)?;
+        sync_unflushed_digests(&self.db, &fresh)?;
         {
             let mut idx = self
                 .unflushed_buckets
@@ -767,8 +787,7 @@ impl RedbBackend {
             confirmations: None,
             server_timestamp: ts,
         };
-        let payload = serde_json::to_vec(&fr)
-            .map_err(|err| StoreError::Internal(format!("encode flush record: {err}")))?;
+        let payload = encode_flush_record(&fr)?;
 
         // Phase 3: short write lock to re-verify state and commit atomically.
         let _wguard = self
@@ -797,6 +816,9 @@ impl RedbBackend {
             let mut flush_tbl = wtx
                 .open_table(FLUSH_RECORDS)
                 .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
+            let mut ud_tbl = wtx
+                .open_table(UNFLUSHED_DIGESTS)
+                .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
 
             if flush_tbl
                 .get(ts)
@@ -815,6 +837,9 @@ impl RedbBackend {
                 global_tbl
                     .insert(h, ts)
                     .map_err(|err| StoreError::Internal(format!("insert global_digest: {err}")))?;
+                ud_tbl.remove(h).map_err(|err| {
+                    StoreError::Internal(format!("remove unflushed_digest: {err}"))
+                })?;
             }
             flush_tbl
                 .insert(ts, payload.as_slice())
@@ -896,21 +921,17 @@ impl RedbBackend {
                 .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
                 .map(|v| v.value().to_vec());
             if let Some(raw) = existing_raw {
-                let mut fr: FlushRecord = serde_json::from_slice(&raw)
-                    .map_err(|err| StoreError::Internal(format!("decode flush_record: {err}")))?;
-                if fr.tx == expected_tx {
-                    if fr.chain_timestamp == 0 {
-                        fr.chain_timestamp = chain_timestamp;
-                        let payload = serde_json::to_vec(&fr).map_err(|err| {
-                            StoreError::Internal(format!("encode flush record: {err}"))
-                        })?;
+                match finalize_flush_record_bytes(&raw, expected_tx, chain_timestamp)? {
+                    FinalizeFlushOutcome::TxMismatch => {}
+                    FinalizeFlushOutcome::AlreadyFinalized(ts_val) => {
+                        final_chain_ts = Some(ts_val);
+                    }
+                    FinalizeFlushOutcome::Updated(payload, ts_val) => {
                         flush_tbl.insert(dbts, payload.as_slice()).map_err(|err| {
                             StoreError::Internal(format!("update flush_record: {err}"))
                         })?;
                         persisted = true;
-                        final_chain_ts = Some(chain_timestamp);
-                    } else {
-                        final_chain_ts = Some(fr.chain_timestamp);
+                        final_chain_ts = Some(ts_val);
                     }
                 }
             }
@@ -946,8 +967,8 @@ impl RedbBackend {
             let Some(info) = self.lookup_tx_coalesced(tx)? else {
                 continue;
             };
-            if info.confirmations == -1 {
-                self.log_error(&format!("{tx}: Confirmations = -1"));
+            if info.confirmations < 0 {
+                self.log_error(&format!("{tx}: Confirmations = {}", info.confirmations));
                 return Err(StoreError::Internal("invalid confirmations".to_string()));
             }
             if info.confirmations < self.cfg.confirmations {
@@ -960,16 +981,10 @@ impl RedbBackend {
         Ok(resolved)
     }
 
-    fn load_flush_record_cached(
-        &self,
-        flush_tbl: &redb::ReadOnlyTable<i64, &[u8]>,
-        batch_cache: &mut HashMap<i64, FlushCacheEntry>,
-        ts: i64,
-    ) -> Result<Option<FlushCacheEntry>, StoreError> {
-        if let Some((fr, tree_opt)) = batch_cache.get(&ts) {
-            return Ok(Some((Arc::clone(fr), tree_opt.as_ref().map(Arc::clone))));
-        }
-
+    /// Loads and decodes a [`FlushRecord`] without holding `self.lock.read()`,
+    /// using `redb`'s MVCC snapshot reader on cache misses so writers are never
+    /// starved by decoding large flush records.
+    fn load_flush_record_unlocked(&self, ts: i64) -> Result<Option<FlushCacheEntry>, StoreError> {
         let cached = {
             let mut cache = self
                 .flush_cache
@@ -977,21 +992,28 @@ impl RedbBackend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.get(ts)
         };
-        if let Some((fr, tree_opt)) = cached {
-            batch_cache.insert(ts, (Arc::clone(&fr), tree_opt.as_ref().map(Arc::clone)));
-            return Ok(Some((fr, tree_opt)));
+        if let Some(hit) = cached {
+            return Ok(Some(hit));
         }
 
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|err| StoreError::Internal(format!("begin read flush_record: {err}")))?;
+        let flush_tbl = rtx
+            .open_table(FLUSH_RECORDS)
+            .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
         let Some(raw) = flush_tbl
             .get(ts)
             .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
         else {
             return Ok(None);
         };
-        let fr = Arc::new(
-            serde_json::from_slice::<FlushRecord>(raw.value())
-                .map_err(|err| StoreError::Internal(format!("decode flush_record: {err}")))?,
-        );
+        let fr = Arc::new(decode_flush_record(raw.value())?);
+        drop(raw);
+        drop(flush_tbl);
+        drop(rtx);
+
         {
             let mut cache = self
                 .flush_cache
@@ -999,36 +1021,37 @@ impl RedbBackend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.insert(ts, Arc::clone(&fr), None);
         }
-        batch_cache.insert(ts, (Arc::clone(&fr), None));
         Ok(Some((fr, None)))
     }
 
-    /// Computes and caches the Merkle tree for a flushed bucket outside the
-    /// store read lock, then extracts the inclusion path for `digest`.
-    fn auth_path_from_batch_cache(
+    /// Returns a cached or freshly built [`MerkleTree`] for a flushed bucket
+    /// outside the store lock and caches it in [`FlushCache`].
+    fn ensure_merkle_tree(
         &self,
-        batch_cache: &mut HashMap<i64, FlushCacheEntry>,
         ts: i64,
-        digest: &Digest,
-    ) -> Branch {
-        let Some((fr, tree_opt)) = batch_cache.get_mut(&ts) else {
-            return Branch::default();
-        };
-        if tree_opt.is_none() {
-            let built = MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new);
-            if let Some(ref mt) = built {
-                let mut cache = self
-                    .flush_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.set_tree(ts, fr.root, Arc::clone(mt));
-            }
-            *tree_opt = built;
+        fr: &FlushRecord,
+        cached_tree: Option<Arc<MerkleTree>>,
+    ) -> Option<Arc<MerkleTree>> {
+        if cached_tree.is_some() {
+            return cached_tree;
         }
-        tree_opt
-            .as_ref()
-            .map(|mt| mt.auth_path(digest))
-            .unwrap_or_default()
+        let built = MerkleTree::from_sorted_leaves(&fr.hashes).map(Arc::new);
+        if let Some(ref mt) = built {
+            let mut cache = self
+                .flush_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.set_tree(ts, fr.root, Arc::clone(mt));
+        }
+        built
+    }
+
+    fn cached_flush_digest_count(&self, ts: i64) -> Option<usize> {
+        let cache = self
+            .flush_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.entries.get(&ts).map(|e| e.fr.hashes.len())
     }
 }
 
@@ -1053,26 +1076,22 @@ impl Backend for RedbBackend {
             }
         }
 
-        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
-        let mut unique_results: Vec<(GetResult, Option<i64>, Option<i64>)> =
-            Vec::with_capacity(unique_digests.len());
-        let mut batch_cache: HashMap<i64, FlushCacheEntry> = HashMap::new();
+        let mut unique_results: Vec<GetResult> = unique_digests
+            .iter()
+            .map(|&digest| GetResult {
+                digest,
+                ..GetResult::default()
+            })
+            .collect();
+        let mut flushed_groups: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
 
-        // Phase 1: single redb read transaction under short store read lock.
+        // Phase 1: short store read lock — look up index entries only (no
+        // FlushRecord decoding, no Merkle tree builds, no per-bucket probing).
         {
             let _rguard = self
                 .lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now_ts = self.now_bucket();
-            let other_unflushed: Vec<i64> = {
-                let idx = self
-                    .unflushed_buckets
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                idx.iter().rev().copied().filter(|&b| b != now_ts).collect()
-            };
-
             let rtx = self
                 .db
                 .begin_read()
@@ -1080,114 +1099,78 @@ impl Backend for RedbBackend {
             let global_tbl = rtx
                 .open_table(GLOBAL_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open global_digests: {err}")))?;
-            let flush_tbl = rtx
-                .open_table(FLUSH_RECORDS)
-                .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
-            let bd_tbl = rtx
-                .open_table(BUCKET_DIGESTS)
-                .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
+            let ud_tbl = rtx
+                .open_table(UNFLUSHED_DIGESTS)
+                .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
 
-            for &digest in &unique_digests {
-                let mut res = GetResult {
-                    digest,
-                    ..GetResult::default()
-                };
-
-                // 1. Check global database (flushed digests).
+            for (idx, &digest) in unique_digests.iter().enumerate() {
                 if let Some(v) = global_tbl
                     .get(&digest)
                     .map_err(|err| StoreError::Internal(format!("get global_digest: {err}")))?
                 {
-                    let dbts = v.value();
-                    let Some((fr, _)) =
-                        self.load_flush_record_cached(&flush_tbl, &mut batch_cache, dbts)?
-                    else {
-                        return Err(StoreError::Internal(format!(
-                            "missing flush record for flushed bucket {dbts}"
-                        )));
-                    };
-
-                    res.error_code = ERROR_OK;
-                    res.tx = fr.tx;
-                    res.merkle_root = fr.root;
-                    res.timestamp = if fr.server_timestamp != 0 {
-                        fr.server_timestamp
-                    } else {
-                        dbts
-                    };
-                    res.flush_timestamp = fr.flush_timestamp;
-                    res.anchored_timestamp = fr.chain_timestamp;
-
-                    let pending_bucket = if fr.chain_timestamp == 0
-                        && fr.tx != Hash::default()
-                        && self.cfg.wallet.is_some()
-                    {
-                        confirming_buckets.insert(dbts, fr.tx);
-                        Some(dbts)
-                    } else {
-                        None
-                    };
-                    unique_results.push((res, Some(dbts), pending_bucket));
-                    continue;
-                }
-
-                // 2. Check current bucket and indexed unflushed buckets (newest-first).
-                let found_unflushed = if bd_tbl
-                    .get((now_ts, &digest))
-                    .map_err(|err| {
-                        StoreError::Internal(format!("get current bucket digest: {err}"))
-                    })?
-                    .is_some()
+                    flushed_groups.entry(v.value()).or_default().push(idx);
+                } else if let Some(v) = ud_tbl
+                    .get(&digest)
+                    .map_err(|err| StoreError::Internal(format!("get unflushed_digest: {err}")))?
                 {
-                    Some(now_ts)
+                    unique_results[idx].error_code = ERROR_OK;
+                    unique_results[idx].timestamp = v.value();
+                    unique_results[idx].anchored_timestamp = 0;
                 } else {
-                    let mut found = None;
-                    for &b_ts in &other_unflushed {
-                        if bd_tbl
-                            .get((b_ts, &digest))
-                            .map_err(|err| {
-                                StoreError::Internal(format!("get previous bucket digest: {err}"))
-                            })?
-                            .is_some()
-                        {
-                            found = Some(b_ts);
-                            break;
-                        }
-                    }
-                    found
-                };
-
-                if let Some(bucket_ts) = found_unflushed {
-                    res.error_code = ERROR_OK;
-                    res.timestamp = bucket_ts;
-                    res.anchored_timestamp = 0;
-                } else {
-                    res.error_code = ERROR_NOT_FOUND;
+                    unique_results[idx].error_code = ERROR_NOT_FOUND;
                 }
-                unique_results.push((res, None, None));
             }
         }
 
-        // Phase 2 (no store lock held): build any missing Merkle trees/auth paths
-        // and coalesce wallet confirmation checks.
-        for (res, flushed_bucket, _) in &mut unique_results {
-            if let Some(dbts) = *flushed_bucket {
-                res.merkle_path =
-                    self.auth_path_from_batch_cache(&mut batch_cache, dbts, &res.digest);
+        // Phase 2 (no store lock held): process one flushed bucket at a time so
+        // peak memory never pins more than one active bucket per request.
+        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
+        let mut pending_indices: Vec<(usize, i64)> = Vec::new();
+        for (dbts, indices) in flushed_groups {
+            let Some((fr, tree_opt)) = self.load_flush_record_unlocked(dbts)? else {
+                return Err(StoreError::Internal(format!(
+                    "missing flush record for flushed bucket {dbts}"
+                )));
+            };
+            let tree = self.ensure_merkle_tree(dbts, &fr, tree_opt);
+            let server_ts = if fr.server_timestamp != 0 {
+                fr.server_timestamp
+            } else {
+                dbts
+            };
+            let is_confirming =
+                fr.chain_timestamp == 0 && fr.tx != Hash::default() && self.cfg.wallet.is_some();
+            if is_confirming {
+                confirming_buckets.insert(dbts, fr.tx);
+            }
+            for idx in indices {
+                let res = &mut unique_results[idx];
+                res.error_code = ERROR_OK;
+                res.tx = fr.tx;
+                res.merkle_root = fr.root;
+                res.timestamp = server_ts;
+                res.flush_timestamp = fr.flush_timestamp;
+                res.anchored_timestamp = fr.chain_timestamp;
+                res.merkle_path = tree
+                    .as_ref()
+                    .map(|mt| mt.auth_path(&res.digest))
+                    .unwrap_or_default();
+                if is_confirming {
+                    pending_indices.push((idx, dbts));
+                }
             }
         }
+
         let resolved = self.resolve_confirming_buckets(&confirming_buckets)?;
-        for (res, _, pending_bucket) in &mut unique_results {
-            if let Some(dbts) = pending_bucket
-                && let Some(status) = resolved.get(dbts)
-            {
+        for (idx, dbts) in pending_indices {
+            if let Some(status) = resolved.get(&dbts) {
                 match *status {
                     BucketConfirmStatus::Finalized(chain_ts) => {
-                        res.anchored_timestamp = chain_ts;
+                        unique_results[idx].anchored_timestamp = chain_ts;
                     }
                     BucketConfirmStatus::Confirming(confs) => {
-                        res.confirmations = Some(confs);
-                        res.min_confirmations = self.cfg.confirmations;
+                        unique_results[idx].confirmations = Some(confs);
+                        unique_results[idx].min_confirmations = self.cfg.confirmations;
                     }
                 }
             }
@@ -1195,17 +1178,28 @@ impl Backend for RedbBackend {
 
         // Phase 3: restore caller order without cloning when all inputs are unique.
         if unique_results.len() == orig_map.len() {
-            Ok(unique_results.into_iter().map(|(r, _, _)| r).collect())
+            Ok(unique_results)
         } else {
             let mut out = Vec::with_capacity(orig_map.len());
             for idx in orig_map {
-                out.push(unique_results[idx].0.clone());
+                out.push(unique_results[idx].clone());
             }
             Ok(out)
         }
     }
 
     fn get_timestamps(&self, timestamps: &[i64]) -> Result<Vec<TimestampResult>, StoreError> {
+        self.get_timestamps_bounded(timestamps, usize::MAX)
+    }
+
+    fn get_timestamps_bounded(
+        &self,
+        timestamps: &[i64],
+        max_response_bytes: usize,
+    ) -> Result<Vec<TimestampResult>, StoreError> {
+        const ENTRY_OVERHEAD_BYTES: usize = 220;
+        const DIGEST_JSON_BYTES: usize = 67;
+
         if timestamps.is_empty() {
             return Ok(Vec::new());
         }
@@ -1221,24 +1215,32 @@ impl Backend for RedbBackend {
         }
 
         let mut unique_ts: Vec<i64> = Vec::with_capacity(timestamps.len());
+        let mut occurrences: Vec<usize> = Vec::with_capacity(timestamps.len());
         let mut seen: HashMap<i64, usize> = HashMap::with_capacity(timestamps.len());
         let mut orig_map: Vec<usize> = Vec::with_capacity(timestamps.len());
         for &ts in timestamps {
             if let Some(&idx) = seen.get(&ts) {
+                occurrences[idx] = occurrences[idx].saturating_add(1);
                 orig_map.push(idx);
             } else {
                 let idx = unique_ts.len();
                 seen.insert(ts, idx);
                 unique_ts.push(ts);
+                occurrences.push(1);
                 orig_map.push(idx);
             }
         }
 
-        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
-        let mut unique_results: Vec<(TimestampResult, Option<i64>)> =
-            Vec::with_capacity(unique_ts.len());
+        #[derive(Clone, Copy)]
+        enum TsBucketState {
+            Missing,
+            Flushed,
+            Unflushed,
+        }
 
-        // Phase 1: single redb read transaction under short store read lock.
+        // Phase 1: short read lock to classify buckets and fail fast on binary
+        // or cached flush records whose digest counts already exceed the limit.
+        let mut states: Vec<TsBucketState> = Vec::with_capacity(unique_ts.len());
         {
             let _rguard = self
                 .lock
@@ -1254,58 +1256,125 @@ impl Backend for RedbBackend {
             let flush_tbl = rtx
                 .open_table(FLUSH_RECORDS)
                 .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
-            let bd_tbl = rtx
-                .open_table(BUCKET_DIGESTS)
-                .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
 
-            let mut batch_cache: HashMap<i64, (Arc<FlushRecord>, Option<Arc<MerkleTree>>)> =
-                HashMap::new();
-
-            for &ts in &unique_ts {
-                let mut res = TimestampResult {
-                    timestamp: ts,
-                    error_code: ERROR_NOT_FOUND,
-                    ..TimestampResult::default()
-                };
+            let mut pre_est: usize = 64;
+            for (u_idx, &ts) in unique_ts.iter().enumerate() {
+                let mult = occurrences[u_idx];
+                pre_est = pre_est.saturating_add(ENTRY_OVERHEAD_BYTES.saturating_mul(mult));
+                if pre_est > max_response_bytes {
+                    return Err(StoreError::PayloadTooLarge);
+                }
 
                 let exists = buckets_tbl
                     .get(ts)
                     .map_err(|err| StoreError::Internal(format!("get bucket: {err}")))?
                     .is_some();
                 if !exists {
-                    unique_results.push((res, None));
+                    states.push(TsBucketState::Missing);
                     continue;
                 }
 
-                if let Some((fr, _)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts)?
+                if let Some(raw) = flush_tbl
+                    .get(ts)
+                    .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
                 {
-                    res.error_code = ERROR_OK;
-                    res.tx = fr.tx;
-                    res.merkle_root = fr.root;
-                    res.digests = fr.hashes.clone();
-                    res.flush_timestamp = fr.flush_timestamp;
-                    res.anchored_timestamp = fr.chain_timestamp;
-                    let pending_bucket = if fr.chain_timestamp == 0
-                        && fr.tx != Hash::default()
-                        && self.cfg.wallet.is_some()
+                    if let Some(count) = self
+                        .cached_flush_digest_count(ts)
+                        .or_else(|| peek_flush_record_digest_count(raw.value()))
                     {
-                        confirming_buckets.insert(ts, fr.tx);
-                        Some(ts)
-                    } else {
-                        None
-                    };
-                    unique_results.push((res, pending_bucket));
+                        pre_est = pre_est.saturating_add(
+                            count.saturating_mul(DIGEST_JSON_BYTES).saturating_mul(mult),
+                        );
+                        if pre_est > max_response_bytes {
+                            return Err(StoreError::PayloadTooLarge);
+                        }
+                    }
+                    states.push(TsBucketState::Flushed);
                 } else {
+                    states.push(TsBucketState::Unflushed);
+                }
+            }
+        }
+
+        // Phase 2 (no store lock held during FlushRecord decoding): load one
+        // bucket at a time, enforcing the response size budget before cloning
+        // or collecting digests.
+        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
+        let mut unique_results: Vec<(TimestampResult, Option<i64>)> =
+            Vec::with_capacity(unique_ts.len());
+        let mut estimated_bytes: usize = 64;
+
+        for (u_idx, (&ts, &state)) in unique_ts.iter().zip(&states).enumerate() {
+            let mult = occurrences[u_idx];
+            estimated_bytes =
+                estimated_bytes.saturating_add(ENTRY_OVERHEAD_BYTES.saturating_mul(mult));
+            if estimated_bytes > max_response_bytes {
+                return Err(StoreError::PayloadTooLarge);
+            }
+
+            let mut res = TimestampResult {
+                timestamp: ts,
+                error_code: ERROR_NOT_FOUND,
+                ..TimestampResult::default()
+            };
+
+            match state {
+                TsBucketState::Missing => {
+                    unique_results.push((res, None));
+                }
+                TsBucketState::Flushed => {
+                    if let Some((fr, _)) = self.load_flush_record_unlocked(ts)? {
+                        let digest_bytes = fr
+                            .hashes
+                            .len()
+                            .saturating_mul(DIGEST_JSON_BYTES)
+                            .saturating_mul(mult);
+                        estimated_bytes = estimated_bytes.saturating_add(digest_bytes);
+                        if estimated_bytes > max_response_bytes {
+                            return Err(StoreError::PayloadTooLarge);
+                        }
+                        res.error_code = ERROR_OK;
+                        res.tx = fr.tx;
+                        res.merkle_root = fr.root;
+                        res.digests = fr.hashes.clone();
+                        res.flush_timestamp = fr.flush_timestamp;
+                        res.anchored_timestamp = fr.chain_timestamp;
+                        let pending_bucket = if fr.chain_timestamp == 0
+                            && fr.tx != Hash::default()
+                            && self.cfg.wallet.is_some()
+                        {
+                            confirming_buckets.insert(ts, fr.tx);
+                            Some(ts)
+                        } else {
+                            None
+                        };
+                        unique_results.push((res, pending_bucket));
+                    } else {
+                        unique_results.push((res, None));
+                    }
+                }
+                TsBucketState::Unflushed => {
+                    let rtx = self
+                        .db
+                        .begin_read()
+                        .map_err(|err| StoreError::Internal(format!("begin read: {err}")))?;
+                    let bd_tbl = rtx.open_table(BUCKET_DIGESTS).map_err(|err| {
+                        StoreError::Internal(format!("open bucket_digests: {err}"))
+                    })?;
                     let mut digests = Vec::new();
                     let lo = (ts, &[0u8; 32]);
                     let hi = (ts, &[0xffu8; 32]);
+                    let per_digest_bytes = DIGEST_JSON_BYTES.saturating_mul(mult);
                     for entry in bd_tbl.range(lo..=hi).map_err(|err| {
                         StoreError::Internal(format!("range bucket_digests: {err}"))
                     })? {
                         let (k, _) = entry.map_err(|err| {
                             StoreError::Internal(format!("read bucket_digest: {err}"))
                         })?;
+                        estimated_bytes = estimated_bytes.saturating_add(per_digest_bytes);
+                        if estimated_bytes > max_response_bytes {
+                            return Err(StoreError::PayloadTooLarge);
+                        }
                         let (_, h) = k.value();
                         digests.push(*h);
                     }
@@ -1316,7 +1385,7 @@ impl Backend for RedbBackend {
             }
         }
 
-        // Phase 2 (no store lock held): coalesce wallet confirmation checks.
+        // Phase 3 (no store lock held): coalesce wallet confirmation checks.
         let resolved = self.resolve_confirming_buckets(&confirming_buckets)?;
         for (res, pending_bucket) in &mut unique_results {
             if let Some(ts) = pending_bucket
@@ -1357,11 +1426,14 @@ impl Backend for RedbBackend {
             return Ok(Vec::new());
         }
 
-        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
-        let mut results: Vec<(GetResult, Option<i64>, Option<i64>)> = Vec::with_capacity(target);
-        let mut batch_cache: HashMap<i64, FlushCacheEntry> = HashMap::new();
+        enum PlannedBucket {
+            Flushed(i64),
+            Unflushed(i64, Vec<Digest>),
+        }
 
-        // Phase 1: single redb read transaction under short store read lock.
+        // Phase 1: short read lock — plan newest buckets without decoding any
+        // FlushRecord under the lock.
+        let mut plan: Vec<PlannedBucket> = Vec::new();
         {
             let _rguard = self
                 .lock
@@ -1381,21 +1453,67 @@ impl Backend for RedbBackend {
                 .open_table(BUCKET_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
 
+            let mut planned_count = 0usize;
             for entry in buckets_tbl
                 .iter()
                 .map_err(|err| StoreError::Internal(format!("iter buckets: {err}")))?
                 .rev()
             {
-                if results.len() >= target {
+                if planned_count >= target {
                     break;
                 }
                 let (k, _) =
                     entry.map_err(|err| StoreError::Internal(format!("read bucket: {err}")))?;
                 let ts = k.value();
 
-                if let Some((fr, _)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, ts)?
+                if let Some(raw) = flush_tbl
+                    .get(ts)
+                    .map_err(|err| StoreError::Internal(format!("get flush_record: {err}")))?
                 {
+                    let count = self
+                        .cached_flush_digest_count(ts)
+                        .or_else(|| peek_flush_record_digest_count(raw.value()))
+                        .unwrap_or(1);
+                    planned_count = planned_count.saturating_add(count);
+                    plan.push(PlannedBucket::Flushed(ts));
+                } else {
+                    let remaining = target.saturating_sub(planned_count);
+                    let mut digests = Vec::with_capacity(remaining);
+                    let lo = (ts, &[0u8; 32]);
+                    let hi = (ts, &[0xffu8; 32]);
+                    for b_entry in bd_tbl.range(lo..=hi).map_err(|err| {
+                        StoreError::Internal(format!("range bucket_digests: {err}"))
+                    })? {
+                        let (bk, _) = b_entry.map_err(|err| {
+                            StoreError::Internal(format!("read bucket_digest: {err}"))
+                        })?;
+                        let (_, digest) = bk.value();
+                        digests.push(*digest);
+                        if digests.len() >= remaining {
+                            break;
+                        }
+                    }
+                    planned_count = planned_count.saturating_add(digests.len());
+                    plan.push(PlannedBucket::Unflushed(ts, digests));
+                }
+            }
+        }
+
+        // Phase 2 (no store lock held): decode and build Merkle paths one
+        // bucket at a time, then coalesce wallet confirmation checks.
+        let mut confirming_buckets: BTreeMap<i64, Hash> = BTreeMap::new();
+        let mut results: Vec<(GetResult, Option<i64>)> = Vec::with_capacity(target);
+
+        for item in plan {
+            if results.len() >= target {
+                break;
+            }
+            match item {
+                PlannedBucket::Flushed(ts) => {
+                    let Some((fr, tree_opt)) = self.load_flush_record_unlocked(ts)? else {
+                        continue;
+                    };
+                    let tree = self.ensure_merkle_tree(ts, &fr, tree_opt);
                     let pending_bucket = if fr.chain_timestamp == 0
                         && fr.tx != Hash::default()
                         && self.cfg.wallet.is_some()
@@ -1417,28 +1535,23 @@ impl Backend for RedbBackend {
                                 flush_timestamp: fr.flush_timestamp,
                                 tx: fr.tx,
                                 merkle_root: fr.root,
-                                merkle_path: Branch::default(),
+                                merkle_path: tree
+                                    .as_ref()
+                                    .map(|mt| mt.auth_path(&digest))
+                                    .unwrap_or_default(),
                             },
-                            Some(ts),
                             pending_bucket,
                         ));
                         if results.len() >= target {
                             break;
                         }
                     }
-                } else {
-                    let lo = (ts, &[0u8; 32]);
-                    let hi = (ts, &[0xffu8; 32]);
-                    for b_entry in bd_tbl.range(lo..=hi).map_err(|err| {
-                        StoreError::Internal(format!("range bucket_digests: {err}"))
-                    })? {
-                        let (bk, _) = b_entry.map_err(|err| {
-                            StoreError::Internal(format!("read bucket_digest: {err}"))
-                        })?;
-                        let (_, digest) = bk.value();
+                }
+                PlannedBucket::Unflushed(ts, digests) => {
+                    for digest in digests {
                         results.push((
                             GetResult {
-                                digest: *digest,
+                                digest,
                                 error_code: ERROR_OK,
                                 timestamp: ts,
                                 confirmations: None,
@@ -1450,7 +1563,6 @@ impl Backend for RedbBackend {
                                 merkle_path: Branch::default(),
                             },
                             None,
-                            None,
                         ));
                         if results.len() >= target {
                             break;
@@ -1460,17 +1572,9 @@ impl Backend for RedbBackend {
             }
         }
 
-        // Phase 2 (no store lock held): build any missing Merkle trees/auth paths
-        // and coalesce wallet confirmation checks.
-        for (res, flushed_bucket, _) in &mut results {
-            if let Some(ts) = *flushed_bucket {
-                res.merkle_path =
-                    self.auth_path_from_batch_cache(&mut batch_cache, ts, &res.digest);
-            }
-        }
         let resolved = self.resolve_confirming_buckets(&confirming_buckets)?;
         let mut out = Vec::with_capacity(results.len());
-        for (mut res, _, pending_bucket) in results {
+        for (mut res, pending_bucket) in results {
             if let Some(ts) = pending_bucket
                 && let Some(status) = resolved.get(&ts)
             {
@@ -1509,15 +1613,6 @@ impl Backend for RedbBackend {
         let mut results = Vec::with_capacity(hashes.len());
         let mut seen_in_batch: HashSet<Digest> = HashSet::with_capacity(hashes.len());
 
-        // Read indexed unflushed buckets instead of scanning all historical BUCKETS.
-        let other_unflushed_buckets: Vec<i64> = {
-            let idx = self
-                .unflushed_buckets
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            idx.iter().rev().copied().filter(|&b| b != ts).collect()
-        };
-
         let effective_max = self
             .cfg
             .max_bucket_digests
@@ -1549,6 +1644,9 @@ impl Backend for RedbBackend {
             let global_tbl = wtx
                 .open_table(GLOBAL_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open global_digests: {err}")))?;
+            let mut ud_tbl = wtx
+                .open_table(UNFLUSHED_DIGESTS)
+                .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
 
             if flush_tbl
                 .get(ts)
@@ -1586,20 +1684,7 @@ impl Backend for RedbBackend {
                     continue;
                 }
 
-                // 1. Check current bucket
-                if bd_tbl
-                    .get((ts, &hash))
-                    .map_err(|err| StoreError::Internal(format!("check current bucket: {err}")))?
-                    .is_some()
-                {
-                    results.push(PutResult {
-                        digest: hash,
-                        error_code: ERROR_EXISTS,
-                    });
-                    continue;
-                }
-
-                // 2. Check global database
+                // 1. Check global database (flushed digests)
                 if global_tbl
                     .get(&hash)
                     .map_err(|err| StoreError::Internal(format!("check global db: {err}")))?
@@ -1612,21 +1697,12 @@ impl Backend for RedbBackend {
                     continue;
                 }
 
-                // 3. Check previous unflushed buckets
-                let mut found_prev = false;
-                for &b_ts in &other_unflushed_buckets {
-                    if bd_tbl
-                        .get((b_ts, &hash))
-                        .map_err(|err| {
-                            StoreError::Internal(format!("check previous bucket: {err}"))
-                        })?
-                        .is_some()
-                    {
-                        found_prev = true;
-                        break;
-                    }
-                }
-                if found_prev {
+                // 2. Check all unflushed buckets (current and historical) in O(1)
+                if ud_tbl
+                    .get(&hash)
+                    .map_err(|err| StoreError::Internal(format!("check unflushed db: {err}")))?
+                    .is_some()
+                {
                     results.push(PutResult {
                         digest: hash,
                         error_code: ERROR_EXISTS,
@@ -1651,6 +1727,9 @@ impl Backend for RedbBackend {
                 bd_tbl
                     .insert((ts, hash), ts)
                     .map_err(|err| StoreError::Internal(format!("insert bucket_digest: {err}")))?;
+                ud_tbl.insert(hash, ts).map_err(|err| {
+                    StoreError::Internal(format!("insert unflushed_digest: {err}"))
+                })?;
             }
 
             if !pending_inserts.is_empty() {
@@ -1735,7 +1814,7 @@ impl Backend for RedbBackend {
     }
 
     fn last_anchor(&self) -> Result<LastAnchorResult, StoreError> {
-        let latest: Option<(i64, Arc<FlushRecord>)> = {
+        let latest_ts: Option<i64> = {
             let _rguard = self
                 .lock
                 .read()
@@ -1748,8 +1827,6 @@ impl Backend for RedbBackend {
             let flush_tbl = rtx
                 .open_table(FLUSH_RECORDS)
                 .map_err(|err| StoreError::Internal(format!("open flush_records: {err}")))?;
-            let mut batch_cache: HashMap<i64, (Arc<FlushRecord>, Option<Arc<MerkleTree>>)> =
-                HashMap::new();
             let mut found = None;
             for entry in flush_tbl
                 .iter()
@@ -1762,17 +1839,16 @@ impl Backend for RedbBackend {
                 if b_ts == now_ts {
                     continue;
                 }
-                if let Some((fr, _)) =
-                    self.load_flush_record_cached(&flush_tbl, &mut batch_cache, b_ts)?
-                {
-                    found = Some((b_ts, fr));
-                    break;
-                }
+                found = Some(b_ts);
+                break;
             }
             found
         };
 
-        let Some((flushed_ts, fr)) = latest else {
+        let Some(flushed_ts) = latest_ts else {
+            return Ok(LastAnchorResult::default());
+        };
+        let Some((fr, _)) = self.load_flush_record_unlocked(flushed_ts)? else {
             return Ok(LastAnchorResult::default());
         };
 
@@ -1789,8 +1865,11 @@ impl Backend for RedbBackend {
             && fr.tx != Hash::default()
             && let Some(info) = self.lookup_tx_coalesced(fr.tx)?
         {
-            if info.confirmations == -1 {
-                self.log_error(&format!("{}: Confirmations = -1", fr.tx));
+            if info.confirmations < 0 {
+                self.log_error(&format!(
+                    "{}: Confirmations = {}",
+                    fr.tx, info.confirmations
+                ));
                 return Err(StoreError::Internal("invalid confirmations".to_string()));
             }
             if info.block_hash != Hash::default() {
@@ -1845,6 +1924,75 @@ fn load_unflushed_buckets(db: &Database) -> Result<BTreeSet<i64>, StoreError> {
     Ok(unflushed)
 }
 
+fn backfill_unflushed_digests_if_needed(
+    db: &Database,
+    unflushed: &BTreeSet<i64>,
+) -> Result<(), StoreError> {
+    let ud_empty = {
+        let rtx = db
+            .begin_read()
+            .map_err(|err| StoreError::Internal(format!("begin read unflushed_digests: {err}")))?;
+        let ud_tbl = rtx
+            .open_table(UNFLUSHED_DIGESTS)
+            .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
+        ud_tbl
+            .is_empty()
+            .map_err(|err| StoreError::Internal(format!("check unflushed_digests: {err}")))?
+    };
+    if (!unflushed.is_empty() && ud_empty) || (unflushed.is_empty() && !ud_empty) {
+        sync_unflushed_digests(db, unflushed)?;
+    }
+    Ok(())
+}
+
+fn sync_unflushed_digests(db: &Database, unflushed: &BTreeSet<i64>) -> Result<(), StoreError> {
+    let wtx = db
+        .begin_write()
+        .map_err(|err| StoreError::Internal(format!("begin sync unflushed_digests: {err}")))?;
+    {
+        let bd_tbl = wtx
+            .open_table(BUCKET_DIGESTS)
+            .map_err(|err| StoreError::Internal(format!("open bucket_digests: {err}")))?;
+        let mut ud_tbl = wtx
+            .open_table(UNFLUSHED_DIGESTS)
+            .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
+
+        let stale: Vec<[u8; 32]> = ud_tbl
+            .iter()
+            .map_err(|err| StoreError::Internal(format!("iter unflushed_digests: {err}")))?
+            .map(|entry| {
+                entry
+                    .map(|(k, _)| *k.value())
+                    .map_err(|err| StoreError::Internal(format!("read unflushed_digest: {err}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for h in &stale {
+            ud_tbl.remove(h).map_err(|err| {
+                StoreError::Internal(format!("remove stale unflushed_digest: {err}"))
+            })?;
+        }
+
+        for &ts in unflushed {
+            let lo = (ts, &[0u8; 32]);
+            let hi = (ts, &[0xffu8; 32]);
+            for entry in bd_tbl
+                .range(lo..=hi)
+                .map_err(|err| StoreError::Internal(format!("range bucket_digests: {err}")))?
+            {
+                let (k, _) = entry
+                    .map_err(|err| StoreError::Internal(format!("read bucket_digest: {err}")))?;
+                let (_, hash) = k.value();
+                ud_tbl.insert(hash, ts).map_err(|err| {
+                    StoreError::Internal(format!("insert unflushed_digest: {err}"))
+                })?;
+            }
+        }
+    }
+    wtx.commit()
+        .map_err(|err| StoreError::Internal(format!("commit sync unflushed_digests: {err}")))?;
+    Ok(())
+}
+
 fn init_tables(db: &Database) -> Result<(), StoreError> {
     let wtx = db
         .begin_write()
@@ -1862,6 +2010,9 @@ fn init_tables(db: &Database) -> Result<(), StoreError> {
         let _ = wtx
             .open_table(GLOBAL_DIGESTS)
             .map_err(|err| StoreError::Internal(format!("init global_digests table: {err}")))?;
+        let _ = wtx
+            .open_table(UNFLUSHED_DIGESTS)
+            .map_err(|err| StoreError::Internal(format!("init unflushed_digests table: {err}")))?;
     }
     wtx.commit()
         .map_err(|err| StoreError::Internal(format!("commit init tables: {err}")))?;
@@ -2803,8 +2954,7 @@ mod tests {
         // Capture the unfinalized FlushRecord snapshot before finalization.
         let rtx = store.db().begin_read().expect("begin_read");
         let ftbl = rtx.open_table(FLUSH_RECORDS).expect("open flush_records");
-        let stale_fr: FlushRecord =
-            serde_json::from_slice(ftbl.get(b0).unwrap().unwrap().value()).unwrap();
+        let stale_fr = decode_flush_record(ftbl.get(b0).unwrap().unwrap().value()).unwrap();
         assert_eq!(stale_fr.chain_timestamp, 0);
         drop(ftbl);
         drop(rtx);
@@ -3042,5 +3192,232 @@ mod tests {
             anchor.block_hash, "",
             "unmined transaction must report empty block_hash rather than 64 zeros"
         );
+    }
+
+    #[test]
+    fn binary_flush_record_and_legacy_json_interop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let wallet = Arc::new(MockWallet::new());
+        wallet.confirmations.store(6, Ordering::SeqCst);
+
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                confirmations: 6,
+                wallet: Some(Arc::clone(&wallet) as Arc<dyn AnchorWallet>),
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                tx_lookup_cache_ttl: Duration::ZERO,
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let hashes = make_hashes(10, 8);
+        let (b0, _) = store.put(&hashes).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+
+        // Verify stored FlushRecord uses compact binary v1 encoding (98 + 32 * n bytes).
+        let raw_bin = {
+            let rtx = store.db().begin_read().unwrap();
+            let tbl = rtx.open_table(FLUSH_RECORDS).unwrap();
+            tbl.get(b0).unwrap().unwrap().value().to_vec()
+        };
+        assert_eq!(raw_bin[0], crate::FLUSH_RECORD_BIN_V1);
+        assert_eq!(raw_bin.len(), 98 + 32 * hashes.len());
+        assert_eq!(peek_flush_record_digest_count(&raw_bin), Some(hashes.len()));
+
+        // Overwrite with legacy JSON FlushRecord (chain_timestamp == 0), clear cache,
+        // and verify reads + lazy finalization still work and upgrade to binary v1.
+        let legacy_fr = decode_flush_record(&raw_bin).expect("decode bin");
+        let legacy_json = serde_json::to_vec(&legacy_fr).expect("encode json");
+        assert_eq!(legacy_json[0], b'{');
+        {
+            let wtx = store.db().begin_write().unwrap();
+            {
+                let mut tbl = wtx.open_table(FLUSH_RECORDS).unwrap();
+                tbl.insert(b0, legacy_json.as_slice()).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        store.sync_indexes_and_caches().expect("clear cache");
+
+        let got = store.get(&hashes).expect("get legacy json");
+        assert_eq!(got[0].anchored_timestamp, 1_700_005_000);
+        verify_digest_inclusion(&got[0].merkle_path, &got[0].digest, &got[0].merkle_root)
+            .expect("valid proof from legacy json");
+
+        let upgraded = {
+            let rtx = store.db().begin_read().unwrap();
+            let tbl = rtx.open_table(FLUSH_RECORDS).unwrap();
+            tbl.get(b0).unwrap().unwrap().value().to_vec()
+        };
+        assert_eq!(upgraded[0], crate::FLUSH_RECORD_BIN_V1);
+        let decoded_final = decode_flush_record(&upgraded).expect("decode upgraded");
+        assert_eq!(decoded_final.chain_timestamp, 1_700_005_000);
+    }
+
+    #[test]
+    fn get_timestamps_bounded_rejects_oversized_buckets_early() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let hashes: Vec<Digest> = (0..100u16)
+            .map(|i| {
+                let mut d = [0u8; 32];
+                d[..2].copy_from_slice(&i.to_le_bytes());
+                d
+            })
+            .collect();
+        let (b0, _) = store.put(&hashes).expect("put");
+
+        // Unflushed bucket (~6700 bytes JSON) rejected under a 1 KiB response cap.
+        assert_eq!(
+            store.get_timestamps_bounded(&[b0], 1024),
+            Err(StoreError::PayloadTooLarge)
+        );
+        assert_eq!(
+            store
+                .get_timestamps_bounded(&[b0], 64 * 1024)
+                .expect("unflushed fits")[0]
+                .digests
+                .len(),
+            100
+        );
+
+        // Flush and clear cache: binary v1 fast-reject triggers PayloadTooLarge too.
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+        store.sync_indexes_and_caches().expect("clear cache");
+
+        assert_eq!(
+            store.get_timestamps_bounded(&[b0], 1024),
+            Err(StoreError::PayloadTooLarge)
+        );
+        // Duplicate timestamp multiplies estimated response size and trips the cap.
+        assert_eq!(
+            store.get_timestamps_bounded(&[b0, b0], 10_000),
+            Err(StoreError::PayloadTooLarge)
+        );
+        assert_eq!(
+            store
+                .get_timestamps_bounded(&[b0], 64 * 1024)
+                .expect("flushed fits")[0]
+                .digests
+                .len(),
+            100
+        );
+    }
+
+    #[test]
+    fn negative_confirmations_rejected_and_use_short_error_ttl() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let wallet = Arc::new(CountingWallet::new());
+        wallet.confirmations.store(-2, Ordering::SeqCst);
+
+        let store = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                enable_collections: true,
+                confirmations: 6,
+                wallet: Some(Arc::clone(&wallet) as Arc<dyn AnchorWallet>),
+                clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                tx_lookup_cache_ttl: Duration::from_secs(60),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("open");
+
+        let d = make_hashes(70, 1)[0];
+        store.put(&[d]).expect("put");
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(store.do_flush().expect("flush"), 1);
+
+        let get_err = store
+            .get(&[d])
+            .expect_err("confirmations < 0 must fail get()");
+        assert!(get_err.to_string().contains("invalid confirmations"));
+
+        let la_err = store
+            .last_anchor()
+            .expect_err("confirmations < 0 must fail last_anchor()");
+        assert!(la_err.to_string().contains("invalid confirmations"));
+
+        // Verify TxLookupCoalescer classifies negative confirmations as invalid (short error TTL).
+        assert!(!TxLookupCoalescer::is_valid_outcome(&Ok(TxLookupResult {
+            block_hash: Hash::default(),
+            timestamp: 0,
+            confirmations: -1,
+            block_height: 0,
+        })));
+        assert!(!TxLookupCoalescer::is_valid_outcome(&Ok(TxLookupResult {
+            block_hash: Hash::default(),
+            timestamp: 0,
+            confirmations: -2,
+            block_height: 0,
+        })));
+    }
+
+    #[test]
+    fn unflushed_digests_index_backfills_legacy_database_on_reopen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clk = Arc::clone(&clock_val);
+        let d = make_hashes(80, 1)[0];
+
+        let b0 = {
+            let store = RedbBackend::open(
+                tmp.path(),
+                RedbBackendConfig {
+                    clock: Arc::new(move || clk.load(Ordering::SeqCst)),
+                    ..RedbBackendConfig::default()
+                },
+            )
+            .expect("open");
+            let (b0, _) = store.put(&[d]).expect("put");
+
+            // Simulate a legacy DB that predates UNFLUSHED_DIGESTS by clearing it.
+            let wtx = store.db().begin_write().unwrap();
+            {
+                let mut ud = wtx.open_table(UNFLUSHED_DIGESTS).unwrap();
+                ud.remove(&d).unwrap();
+            }
+            wtx.commit().unwrap();
+            b0
+        };
+
+        // Reopen must automatically backfill UNFLUSHED_DIGESTS so get() and put() work.
+        clock_val.fetch_add(3600, Ordering::SeqCst);
+        let clk2 = Arc::clone(&clock_val);
+        let reopened = RedbBackend::open(
+            tmp.path(),
+            RedbBackendConfig {
+                clock: Arc::new(move || clk2.load(Ordering::SeqCst)),
+                ..RedbBackendConfig::default()
+            },
+        )
+        .expect("reopen");
+
+        let got = reopened.get(&[d]).expect("get after backfill");
+        assert_eq!(got[0].error_code, ERROR_OK);
+        assert_eq!(got[0].timestamp, b0);
+
+        let (_, pr) = reopened.put(&[d]).expect("put dup after backfill");
+        assert_eq!(pr[0].error_code, ERROR_EXISTS);
     }
 }

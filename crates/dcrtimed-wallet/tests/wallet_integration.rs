@@ -364,7 +364,29 @@ fn grpc_anchor_wallet_talks_mtls_h2_to_live_purse_grpc_server() {
     assert_eq!(mined.block_height, 4);
     assert_eq!(mined.timestamp, 1_700_000_240);
 
-    client.close();
+    // 5. Calling GrpcAnchorWallet from inside a Tokio spawn_blocking thread
+    //    (matching dcrtimed handlers) must succeed via the dedicated runtime.
+    let client_arc = Arc::new(client);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let c_clone = Arc::clone(&client_arc);
+    let (sb_bal, sb_mined) = rt.block_on(async move {
+        tokio::task::spawn_blocking(move || {
+            let b = c_clone.get_balance().expect("spawn_blocking balance");
+            let l = c_clone.lookup_tx(tx_hash).expect("spawn_blocking lookup");
+            (b, l)
+        })
+        .await
+        .expect("join spawn_blocking")
+    });
+    assert!(sb_bal.total > 0 && sb_bal.total < 500_000_000);
+    assert_eq!(sb_bal.spendable, sb_bal.total);
+    assert_eq!(sb_mined.confirmations, 3);
+
+    client_arc.close();
     parent_cancel.cancel();
     server.shutdown();
     let _ = loader.unload_wallet();

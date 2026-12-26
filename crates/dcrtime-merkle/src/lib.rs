@@ -183,6 +183,47 @@ const MAX_FLAG_BYTES: usize = ((MAX_MERKLE_LEAVES as usize)
 .div_ceil(8);
 /// Maximum base64 length encoding [`MAX_FLAG_BYTES`] bytes.
 const MAX_FLAG_BASE64_LEN: usize = MAX_FLAG_BYTES.div_ceil(3).saturating_mul(4);
+/// Maximum number of hashes a structurally valid partial Merkle branch up to
+/// [`MAX_MERKLE_LEAVES`] leaves can consume (each consumed hash covers at least
+/// one leaf of the tree).
+const MAX_BRANCH_HASHES: usize = MAX_MERKLE_LEAVES as usize;
+
+struct FlexibleHashes(Vec<Digest>);
+
+impl<'de> Deserialize<'de> for FlexibleHashes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HashesVisitor;
+
+        impl<'de> Visitor<'de> for HashesVisitor {
+            type Value = FlexibleHashes;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("null or sequence of 32-byte digests")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleHashes(Vec::new()))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FlexibleHashes(Vec::new()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<FlexibleDigest>()? {
+                    if out.len() >= MAX_BRANCH_HASHES {
+                        return Err(de::Error::custom("hashes exceed maximum allowed length"));
+                    }
+                    out.push(item.0);
+                }
+                Ok(FlexibleHashes(out))
+            }
+        }
+
+        deserializer.deserialize_any(HashesVisitor)
+    }
+}
 
 struct FlexibleFlags(Vec<u8>);
 
@@ -259,8 +300,8 @@ impl<'de> Deserialize<'de> for Branch {
                             num_leaves = map.next_value()?;
                         }
                         "Hashes" | "hashes" => {
-                            let opt: Option<Vec<FlexibleDigest>> = map.next_value()?;
-                            hashes = opt.unwrap_or_default().into_iter().map(|d| d.0).collect();
+                            let opt: Option<FlexibleHashes> = map.next_value()?;
+                            hashes = opt.map(|h| h.0).unwrap_or_default();
                         }
                         "Flags" | "flags" => {
                             let opt: Option<FlexibleFlags> = map.next_value()?;
@@ -549,7 +590,8 @@ pub fn root(hashes: &[Digest]) -> Option<Digest> {
 
 struct AuthPathBuilder<'a> {
     num_leaves: u32,
-    matched_bits: Vec<u8>,
+    match_start: u64,
+    match_end: u64,
     bits: Vec<u8>,
     all_hashes: &'a [Digest],
     final_hashes: Vec<Digest>,
@@ -573,17 +615,13 @@ impl AuthPathBuilder<'_> {
     }
 
     fn traverse_and_build(&mut self, height: u32, pos: u32) {
-        let mut is_parent = 0u8;
-        let start = u64::from(pos) << height;
-        let end = u64::from(pos.saturating_add(1)) << height;
-        let limit = u64::from(self.num_leaves);
-        let mut i = start;
-        while i < end && i < limit {
-            if let Ok(idx) = usize::try_from(i) {
-                is_parent |= self.matched_bits[idx];
-            }
-            i = i.saturating_add(1);
-        }
+        let start = u64::from(pos).checked_shl(height).unwrap_or(u64::MAX);
+        let end = u64::from(pos.saturating_add(1))
+            .checked_shl(height)
+            .unwrap_or(u64::MAX);
+        let is_parent = u8::from(
+            self.match_start < self.match_end && start < self.match_end && self.match_start < end,
+        );
         self.bits.push(is_parent);
 
         if height == 0 || is_parent == 0 {
@@ -617,16 +655,19 @@ pub fn auth_path(leaves: &[Digest], target: &Digest) -> Option<Branch> {
     let mut sorted = leaves.to_vec();
     sorted.sort_unstable();
 
-    let matched_bits: Vec<u8> = sorted.iter().map(|h| u8::from(h == target)).collect();
+    let match_start = u64::try_from(sorted.partition_point(|h| h < target)).unwrap_or(u64::MAX);
+    let match_end = u64::try_from(sorted.partition_point(|h| h <= target)).unwrap_or(u64::MAX);
+    let height = tree_height(num_leaves);
+    let top_h = usize::try_from(height).unwrap_or(0);
     let mut builder = AuthPathBuilder {
         num_leaves,
-        matched_bits,
-        bits: Vec::new(),
+        match_start,
+        match_end,
+        bits: Vec::with_capacity(top_h.saturating_mul(2).saturating_add(1)),
         all_hashes: &sorted,
-        final_hashes: Vec::new(),
+        final_hashes: Vec::with_capacity(top_h.saturating_add(1)),
     };
 
-    let height = tree_height(num_leaves);
     builder.traverse_and_build(height, 0);
 
     let flag_len = builder.bits.len().div_ceil(8);
@@ -1069,6 +1110,80 @@ mod tests {
         assert!(
             serde_json::from_str::<Branch>(&bad_json).is_err(),
             "flags exceeding MAX_FLAG_BYTES must fail deserialization"
+        );
+    }
+
+    #[test]
+    fn branch_deserialize_rejects_oversized_hashes_array() {
+        use std::io::{self, Read};
+
+        struct OversizedHashesReader {
+            prefix: &'static [u8],
+            prefix_pos: usize,
+            remaining: usize,
+            item: &'static [u8],
+            item_pos: usize,
+            emitted_first: bool,
+            suffix: &'static [u8],
+            suffix_pos: usize,
+        }
+
+        impl Read for OversizedHashesReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.prefix_pos < self.prefix.len() {
+                    let n = (self.prefix.len() - self.prefix_pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+                    self.prefix_pos += n;
+                    return Ok(n);
+                }
+                if self.remaining > 0 {
+                    let mut written = 0usize;
+                    while written < buf.len() && self.remaining > 0 {
+                        let slice = if self.emitted_first {
+                            self.item
+                        } else {
+                            &self.item[1..]
+                        };
+                        let avail = slice.len() - self.item_pos;
+                        let n = avail.min(buf.len() - written);
+                        buf[written..written + n]
+                            .copy_from_slice(&slice[self.item_pos..self.item_pos + n]);
+                        written += n;
+                        self.item_pos += n;
+                        if self.item_pos == slice.len() {
+                            self.item_pos = 0;
+                            self.emitted_first = true;
+                            self.remaining -= 1;
+                        }
+                    }
+                    return Ok(written);
+                }
+                if self.suffix_pos < self.suffix.len() {
+                    let n = (self.suffix.len() - self.suffix_pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.suffix[self.suffix_pos..self.suffix_pos + n]);
+                    self.suffix_pos += n;
+                    return Ok(n);
+                }
+                Ok(0)
+            }
+        }
+
+        let reader = OversizedHashesReader {
+            prefix: br#"{"NumLeaves":1,"Hashes":["#,
+            prefix_pos: 0,
+            remaining: MAX_BRANCH_HASHES.saturating_add(1),
+            item: br#","0000000000000000000000000000000000000000000000000000000000000000""#,
+            item_pos: 0,
+            emitted_first: false,
+            suffix: br#"],"Flags":"AQ=="}"#,
+            suffix_pos: 0,
+        };
+        let err = serde_json::from_reader::<_, Branch>(reader)
+            .expect_err("oversized Hashes array must fail deserialization");
+        assert!(
+            err.to_string()
+                .contains("hashes exceed maximum allowed length"),
+            "unexpected error: {err}"
         );
     }
 }

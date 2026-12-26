@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
@@ -287,7 +287,10 @@ impl Config {
             .unwrap_or_else(|| app_data.join(DEFAULT_CONFIG_FILENAME));
 
         let mut merged = match fs::read_to_string(&config_file) {
-            Ok(raw) => RawOptions::parse_ini(&raw)?,
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                RawOptions::parse_ini(&raw)?
+            }
             Err(err) if !explicit_config && err.kind() == std::io::ErrorKind::NotFound => {
                 RawOptions::default()
             }
@@ -436,8 +439,12 @@ impl Config {
             .filter(|s| !s.trim().is_empty())
             .map(clean_and_expand_path);
 
-        let wallet_pass = Zeroizing::new(merged.wallet_pass.unwrap_or_default());
-        let dcrd_pass = Zeroizing::new(merged.dcrd_pass.unwrap_or_default());
+        let wallet_pass = merged
+            .wallet_pass
+            .unwrap_or_else(|| Zeroizing::new(String::new()));
+        let dcrd_pass = merged
+            .dcrd_pass
+            .unwrap_or_else(|| Zeroizing::new(String::new()));
 
         // Validate mode-specific requirements.
         if store_host.is_some() {
@@ -663,11 +670,11 @@ struct RawOptions {
     embedded_wallet: bool,
     embedded_wallet_set: bool,
     wallet_dir: Option<String>,
-    wallet_pass: Option<String>,
+    wallet_pass: Option<Zeroizing<String>>,
     spv_connect: Vec<String>,
     dcrd_host: Option<String>,
     dcrd_user: Option<String>,
-    dcrd_pass: Option<String>,
+    dcrd_pass: Option<Zeroizing<String>>,
     dcrd_cert: Option<String>,
     wallet_account: Option<u32>,
     api_tokens: Vec<String>,
@@ -850,11 +857,11 @@ impl RawOptions {
                 self.embedded_wallet_set = true;
             }
             "walletdir" => self.wallet_dir = Some(need_val()?),
-            "walletpass" => self.wallet_pass = Some(need_val()?),
+            "walletpass" => self.wallet_pass = Some(Zeroizing::new(need_val()?)),
             "spvconnect" => self.spv_connect.push(need_val()?),
             "dcrdhost" => self.dcrd_host = Some(need_val()?),
             "dcrduser" => self.dcrd_user = Some(need_val()?),
-            "dcrdpass" => self.dcrd_pass = Some(need_val()?),
+            "dcrdpass" => self.dcrd_pass = Some(Zeroizing::new(need_val()?)),
             "dcrdcert" => self.dcrd_cert = Some(need_val()?),
             "walletaccount" => {
                 let s = need_val()?;
@@ -968,7 +975,11 @@ impl RawOptions {
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim();
-                let val = strip_inline_comment(v.trim());
+                let is_secret = matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "walletpass" | "dcrdpass" | "apitoken"
+                );
+                let val = Zeroizing::new(dcrtime_api::parse_ini_value(v, !is_secret));
                 opts.apply_kv(key, Some(&val), true)
                     .map_err(|err| format!("config line {}: {err}", line_no.saturating_add(1)))?;
             } else {
@@ -1029,26 +1040,6 @@ fn is_bool_flag(name: &str) -> bool {
     )
 }
 
-fn strip_inline_comment(val: &str) -> String {
-    let trimmed = val.trim();
-    if let Some(unquoted) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return unquoted.to_string();
-    }
-    if let Some(unquoted) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return unquoted.to_string();
-    }
-    let mut out = trimmed;
-    for marker in [" ;", " #", "\t;", "\t#"] {
-        if let Some((before, _)) = out.split_once(marker) {
-            out = before.trim_end();
-        }
-    }
-    out.to_string()
-}
-
 /// Returns CLI usage text for `dcrtimed --help`.
 #[must_use]
 pub fn usage_text() -> String {
@@ -1098,12 +1089,6 @@ Daemon Options:
   -h, --help                 Show this help message
 "
     .to_string()
-}
-
-/// Checks whether a certificate file exists on disk (helper used by config & tests).
-#[must_use]
-pub fn path_exists(path: &Path) -> bool {
-    path.exists()
 }
 
 #[cfg(test)]
@@ -1260,5 +1245,40 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         assert!(Config::load(&default_args).is_ok());
+    }
+
+    #[test]
+    fn ini_preserves_hash_and_semicolon_in_secrets_and_strips_comments_elsewhere() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("dcrtimed.conf");
+        fs::write(
+            &conf,
+            "simnet=1 # local simnet\n\
+             embeddedwallet=1 ; use embedded wallet\n\
+             walletpass=correct #horse ;battery\n\
+             dcrdpass=\"quoted #pass ;val\"\n\
+             apitoken=tok #not-a-comment\n\
+             confirmations=3 # inline comment\n",
+        )
+        .unwrap();
+
+        let args: Vec<String> = vec![
+            "-C",
+            conf.to_str().unwrap(),
+            "-A",
+            dir.path().to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+        let LoadOutcome::Run(cfg) = Config::load(&args).expect("load config") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.network, Network::SimNet);
+        assert_eq!(cfg.confirmations, 3);
+        assert_eq!(cfg.wallet_pass.as_str(), "correct #horse ;battery");
+        assert_eq!(cfg.dcrd_pass.as_str(), "quoted #pass ;val");
+        assert_eq!(cfg.api_tokens, vec!["tok #not-a-comment"]);
     }
 }

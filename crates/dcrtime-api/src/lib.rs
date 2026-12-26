@@ -422,6 +422,39 @@ pub fn clean_and_expand_path(raw: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Parses an INI option value consistently across `dcrtimed.conf` and
+/// `dcrtime.conf`.
+///
+/// When wrapped in a matching pair of single or double quotes, removes only
+/// that outer pair and preserves all interior characters (including `#` and
+/// `;`). Otherwise, optionally strips trailing whitespace-prefixed inline
+/// comments (` ;`, ` #`, `\t;`, `\t#`) when `strip_inline_comments` is `true`
+/// (disabled for secret keys such as `walletpass`, `dcrdpass`, and `apitoken`
+/// so unquoted secrets containing ` #` or ` ;` are never silently truncated).
+#[must_use]
+pub fn parse_ini_value(raw: &str, strip_inline_comments: bool) -> String {
+    let trimmed = raw.trim();
+    if let Some(unquoted) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return unquoted.to_string();
+    }
+    if let Some(unquoted) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return unquoted.to_string();
+    }
+    if !strip_inline_comments {
+        return trimmed.to_string();
+    }
+    let mut out = trimmed;
+    for marker in [" ;", " #", "\t;", "\t#"] {
+        if let Some((before, _)) = out.split_once(marker) {
+            out = before.trim_end();
+        }
+    }
+    out.to_string()
+}
+
 /// Deserializes a JSON `null` or missing array as an empty `Vec<T>`, matching
 /// Go's `encoding/json` slice decoding semantics.
 pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -559,5 +592,29 @@ mod tests {
         assert_eq!(script[1], 0x20);
         assert_eq!(extract_null_data_merkle_root_v0(&script), Some(root));
         assert_eq!(extract_null_data_merkle_root_v0(&script[..33]), None);
+    }
+
+    #[test]
+    fn parse_ini_value_handles_quotes_and_inline_comments_consistently() {
+        // Non-secret keys strip trailing whitespace-prefixed inline comments.
+        assert_eq!(parse_ini_value("127.0.0.1 # local", true), "127.0.0.1");
+        assert_eq!(parse_ini_value("59152\t; testnet", true), "59152");
+        assert_eq!(
+            parse_ini_value(" \"quoted # value ; keep\" ", true),
+            "quoted # value ; keep"
+        );
+        assert_eq!(parse_ini_value("'single ; value'", true), "single ; value");
+
+        // Unmatched quotes are preserved and only one matching outer quote pair is stripped.
+        assert_eq!(parse_ini_value("abc'", false), "abc'");
+        assert_eq!(parse_ini_value("\"'abc'\"", false), "'abc'");
+        assert_eq!(parse_ini_value("\"foo'\"", false), "foo'");
+
+        // Secret keys preserve unquoted `#` and `;` substrings verbatim.
+        assert_eq!(parse_ini_value("my #secret ;val", false), "my #secret ;val");
+        assert_eq!(
+            parse_ini_value("  tok\t#notcomment  ", false),
+            "tok\t#notcomment"
+        );
     }
 }

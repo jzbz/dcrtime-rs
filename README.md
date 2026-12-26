@@ -133,7 +133,7 @@ While maintaining REST/JSON/Merkle wire compatibility, `dcrtime-rs` fixes severa
 3. **Proxy error passthrough**: Avoids re-reading an exhausted response body and double-wrapping upstream JSON error strings.
 4. **`/v2/last-digests` response completeness**: Populates `flushtimestamp` and emits an empty Merkle `Branch` for unflushed buckets.
 5. **Unflushed digest lookup**: Populates `servertimestamp` with the bucket timestamp instead of `0`.
-6. **Batch `Put` semantics**: Keeps the current bucket timestamp on previous-bucket collisions and returns `Exists` for intra-batch duplicate digests.
+6. **Batch `Put` semantics**: Keeps the current bucket timestamp on previous-bucket collisions; `RedbBackend::put` returns `Exists` for intra-batch duplicate digests while the HTTP batch endpoints reject duplicate digests in a single request with HTTP 400.
 7. **Database restore**: Preserves `FlushRecord.ServerTimestamp` from `FlushRecordJSON.timestamp`.
 8. **Admin `fsck` & `unflush`**: Walks all timestamp buckets chronologically in Phase 3 and transactionally cleans `GLOBAL_DIGESTS` entries during `unflush`.
 9. **Hardened Merkle verifier**: Uses exact integer tree height, bounds `num_leaves`, validates trailing flag bits without panicking, and explicitly verifies that the queried digest is among the branch's matched leaves (`verify_digest_inclusion`).

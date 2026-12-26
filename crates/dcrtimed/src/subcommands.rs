@@ -241,13 +241,17 @@ pub fn run_fsck(args: &[String]) -> Result<(), String> {
     }
     let net = selected_net(testnet, simnet);
     let db_root = root.unwrap_or_else(|| default_data_dir(net));
-    let resolved_url = url.unwrap_or_else(|| {
-        if testnet {
-            DEFAULT_TESTNET_DCRDATA_TX_URL.to_string()
-        } else {
-            DEFAULT_MAINNET_DCRDATA_TX_URL.to_string()
+    let resolved_url = match url {
+        Some(u) => u,
+        None if simnet && !offline => {
+            return Err(
+                "--simnet has no public dcrdata explorer; pass --offline or --url=URL".to_string(),
+            );
         }
-    });
+        None if testnet => DEFAULT_TESTNET_DCRDATA_TX_URL.to_string(),
+        None if simnet => String::new(),
+        None => DEFAULT_MAINNET_DCRDATA_TX_URL.to_string(),
+    };
     let ca_pem = match cert_path {
         Some(p) => {
             Some(std::fs::read(&p).map_err(|err| format!("read CA {}: {err}", p.display()))?)
@@ -465,7 +469,13 @@ pub fn run_initwallet(args: &[String]) -> Result<(), String> {
     let mut app_data: Option<PathBuf> = None;
     let mut wallet_dir: Option<PathBuf> = None;
     let mut wallet_pass: Option<Zeroizing<String>> = None;
+    let mut wallet_pass_file: Option<PathBuf> = None;
+    let mut wallet_pass_stdin = false;
+    let mut wallet_pass_from_argv = false;
     let mut seed: Option<Zeroizing<String>> = None;
+    let mut seed_file: Option<PathBuf> = None;
+    let mut seed_stdin = false;
+    let mut seed_from_argv = false;
     let mut testnet = false;
     let mut simnet = false;
 
@@ -478,12 +488,16 @@ pub fn run_initwallet(args: &[String]) -> Result<(), String> {
                 print!(
                     "Usage: dcrtimed initwallet [OPTIONS]\n\
                      Options:\n\
-                       -A, --appdata=DIR      Application home directory\n\
-                           --walletdir=DIR    Embedded wallet base directory\n\
-                           --walletpass=PASS  Private wallet passphrase (required)\n\
-                           --seed=SEED        Optional existing hex or 33-word PGP seed\n\
-                           --testnet          Initialize TestNet3 wallet\n\
-                           --simnet           Initialize SimNet wallet\n"
+                       -A, --appdata=DIR          Application home directory\n\
+                           --walletdir=DIR        Embedded wallet base directory\n\
+                           --walletpass-file=PATH Read private wallet passphrase from file\n\
+                           --walletpass-stdin     Read private wallet passphrase from stdin\n\
+                           --walletpass=PASS      Private wallet passphrase via argv (avoid on shared hosts)\n\
+                           --seed-file=PATH       Read optional hex or 33-word PGP seed from file\n\
+                           --seed-stdin           Read optional hex or 33-word PGP seed from stdin\n\
+                           --seed=SEED            Optional seed via argv (avoid on shared hosts)\n\
+                           --testnet              Initialize TestNet3 wallet\n\
+                           --simnet               Initialize SimNet wallet\n"
                 );
                 return Ok(());
             }
@@ -499,10 +513,24 @@ pub fn run_initwallet(args: &[String]) -> Result<(), String> {
             }
             "walletpass" => {
                 wallet_pass = Some(Zeroizing::new(take_val(args, &mut i, inline_val, flag)?));
+                wallet_pass_from_argv = true;
             }
+            "walletpass-file" => {
+                wallet_pass_file = Some(clean_and_expand_path(&take_val(
+                    args, &mut i, inline_val, flag,
+                )?));
+            }
+            "walletpass-stdin" => wallet_pass_stdin = true,
             "seed" => {
                 seed = Some(Zeroizing::new(take_val(args, &mut i, inline_val, flag)?));
+                seed_from_argv = true;
             }
+            "seed-file" => {
+                seed_file = Some(clean_and_expand_path(&take_val(
+                    args, &mut i, inline_val, flag,
+                )?));
+            }
+            "seed-stdin" => seed_stdin = true,
             "testnet" => testnet = true,
             "simnet" => simnet = true,
             other => return Err(format!("unknown initwallet option '{other}'")),
@@ -513,10 +541,58 @@ pub fn run_initwallet(args: &[String]) -> Result<(), String> {
     if testnet && simnet {
         return Err("--testnet and --simnet cannot be used together".to_string());
     }
+    if wallet_pass_stdin && seed_stdin {
+        return Err(
+            "--walletpass-stdin and --seed-stdin cannot both be used; pass --walletpass-file or --seed-file for one of them"
+                .to_string(),
+        );
+    }
+    let pass_sources = usize::from(wallet_pass_from_argv)
+        .saturating_add(usize::from(wallet_pass_file.is_some()))
+        .saturating_add(usize::from(wallet_pass_stdin));
+    if pass_sources > 1 {
+        return Err(
+            "specify only one of --walletpass, --walletpass-file, or --walletpass-stdin"
+                .to_string(),
+        );
+    }
+    let seed_sources = usize::from(seed_from_argv)
+        .saturating_add(usize::from(seed_file.is_some()))
+        .saturating_add(usize::from(seed_stdin));
+    if seed_sources > 1 {
+        return Err("specify only one of --seed, --seed-file, or --seed-stdin".to_string());
+    }
+
+    if wallet_pass_from_argv {
+        eprintln!(
+            "Warning: passing --walletpass via command-line arguments may expose it in process listings; prefer --walletpass-file or --walletpass-stdin"
+        );
+    }
+    if seed_from_argv {
+        eprintln!(
+            "Warning: passing --seed via command-line arguments may expose it in process listings; prefer --seed-file or --seed-stdin"
+        );
+    }
+
+    if let Some(ref path) = wallet_pass_file {
+        wallet_pass = Some(read_secret_file(path, "wallet passphrase")?);
+    } else if wallet_pass_stdin {
+        wallet_pass = Some(read_secret_stdin("wallet passphrase")?);
+    }
+
+    if let Some(ref path) = seed_file {
+        seed = Some(read_secret_file(path, "wallet seed")?);
+    } else if seed_stdin {
+        seed = Some(read_secret_stdin("wallet seed")?);
+    }
+
     let net = selected_net(testnet, simnet);
     let pass = wallet_pass
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| "--walletpass is required".to_string())?;
+        .ok_or_else(|| {
+            "a non-empty wallet passphrase is required (--walletpass-file, --walletpass-stdin, or --walletpass)"
+                .to_string()
+        })?;
 
     let target_dir = match wallet_dir {
         Some(base) => base.join(net.dir_name()),
@@ -605,11 +681,27 @@ fn take_val(
     Ok(val.clone())
 }
 
-/// Helper to read a bucket snapshot directly (re-exported for subcommands).
-pub fn inspect_bucket_dir(root: &Path, ts: i64) -> Result<usize, String> {
-    let backend = RedbBackend::open_existing(root).map_err(|e| e.to_string())?;
-    let (digests, _) = backend.inspect_bucket(ts).map_err(|e| e.to_string())?;
-    Ok(digests.len())
+fn trim_trailing_newlines(buf: &mut Zeroizing<String>) {
+    while buf.ends_with('\n') || buf.ends_with('\r') {
+        buf.pop();
+    }
+}
+
+fn read_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("read {label} file {}: {err}", path.display()))?;
+    let mut secret = Zeroizing::new(raw);
+    trim_trailing_newlines(&mut secret);
+    Ok(secret)
+}
+
+fn read_secret_stdin(label: &str) -> Result<Zeroizing<String>, String> {
+    let mut secret = Zeroizing::new(String::new());
+    io::stdin()
+        .read_line(&mut secret)
+        .map_err(|err| format!("read {label} from stdin: {err}"))?;
+    trim_trailing_newlines(&mut secret);
+    Ok(secret)
 }
 
 fn make_restore_temp_path(dst_db: &Path) -> PathBuf {
@@ -691,5 +783,69 @@ mod tests {
         ])
         .expect_err("existing destination must be refused");
         assert!(err4.contains("already exists"), "{err4}");
+    }
+
+    #[test]
+    fn fsck_simnet_without_offline_or_url_fails_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = run_fsck(&[
+            "--simnet".to_string(),
+            "--root".to_string(),
+            tmp.path().to_str().unwrap().to_string(),
+        ])
+        .expect_err("--simnet without --offline or --url must fail");
+        assert!(err.contains("--simnet"), "{err}");
+        assert!(err.contains("--offline"), "{err}");
+    }
+
+    #[test]
+    fn initwallet_supports_secret_files_and_rejects_conflicting_sources() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pass_file = tmp.path().join("pass.txt");
+        let seed_file = tmp.path().join("seed.txt");
+        fs::write(&pass_file, "file-secret-pass\r\n").expect("write pass file");
+        fs::write(&seed_file, format!("{}\n", "11".repeat(32))).expect("write seed file");
+
+        // Conflicting sources rejected cleanly.
+        let conflict = run_initwallet(&[
+            "--simnet".to_string(),
+            "--appdata".to_string(),
+            tmp.path().to_str().unwrap().to_string(),
+            "--walletpass-stdin".to_string(),
+            "--seed-stdin".to_string(),
+        ])
+        .expect_err("cannot read both pass and seed from stdin");
+        assert!(conflict.contains("cannot both be used"), "{conflict}");
+
+        let dup_pass = run_initwallet(&[
+            "--simnet".to_string(),
+            "--appdata".to_string(),
+            tmp.path().to_str().unwrap().to_string(),
+            "--walletpass".to_string(),
+            "inline".to_string(),
+            "--walletpass-file".to_string(),
+            pass_file.to_str().unwrap().to_string(),
+        ])
+        .expect_err("cannot pass both --walletpass and --walletpass-file");
+        assert!(dup_pass.contains("specify only one"), "{dup_pass}");
+
+        // Valid initialization from files without placing secrets in argv.
+        run_initwallet(&[
+            "--simnet".to_string(),
+            "--appdata".to_string(),
+            tmp.path().to_str().unwrap().to_string(),
+            "--walletpass-file".to_string(),
+            pass_file.to_str().unwrap().to_string(),
+            "--seed-file".to_string(),
+            seed_file.to_str().unwrap().to_string(),
+        ])
+        .expect("initwallet with files");
+        assert!(
+            tmp.path()
+                .join("wallet")
+                .join("simnet")
+                .join("wallet.redb")
+                .is_file()
+        );
     }
 }

@@ -17,7 +17,9 @@ use dcrtime_api::{
 };
 use dcrtime_merkle::{Branch, Digest, verify_digest_inclusion};
 use dcrtime_net::dcrdata::verify_dcrdata_anchor;
-use dcrtime_net::http_client::{HttpResponse, SyncHttpClient, extract_json_error};
+use dcrtime_net::http_client::{
+    HttpResponse, SyncHttpClient, extract_json_error, sanitize_error_body,
+};
 use sha2::{Digest as _, Sha256};
 
 /// Semantic version string reported by `dcrtime` and `dcrtime_checker`.
@@ -25,6 +27,8 @@ pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const CLIENT_ID: &str = "dcrtime cli";
 const HASH_BUF_SIZE: usize = 64 * 1024;
+const MAX_PROOF_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_CHARS: usize = 512;
 const ATOMS_PER_DCR: f64 = 1e8;
 
 /// Computes the SHA-256 digest of a file (or stdin when `path == "-"`) using a
@@ -837,8 +841,8 @@ pub fn run_dcrtime_checker(args: &[String], out: &mut dyn Write) -> Result<(), S
         writeln!(out, "{computed_hex}  {file}").map_err(|e| e.to_string())?;
     }
 
-    let proof_bytes =
-        fs::read(&proof_file).map_err(|err| format!("read proof {proof_file}: {err}"))?;
+    let proof_bytes = read_bounded_file(&proof_file, MAX_PROOF_FILE_BYTES)
+        .map_err(|err| format!("read proof {proof_file}: {err}"))?;
     let candidates = extract_proof_candidates(&proof_bytes, api_version)?;
     let matched = candidates
         .into_iter()
@@ -937,7 +941,7 @@ fn extract_proof_candidates(raw: &[u8], api_version: u32) -> Result<Vec<ProofEnt
 
     // API v2 supports batch VerifyBatchReply, single VerifyReply, and standalone VerifyDigest.
     if val.get("digests").is_some_and(serde_json::Value::is_array)
-        && let Ok(batch) = serde_json::from_value::<v2::VerifyBatchReply>(val.clone())
+        && let Ok(batch) = <v2::VerifyBatchReply as serde::Deserialize>::deserialize(&val)
     {
         for vd in batch.digests {
             out.push(ProofEntry {
@@ -954,7 +958,7 @@ fn extract_proof_candidates(raw: &[u8], api_version: u32) -> Result<Vec<ProofEnt
 
     // Single v2::VerifyReply (`{"id": "...", "digest": {...}, "timestamp": {...}}`)
     if val.get("digest").is_some_and(serde_json::Value::is_object)
-        && let Ok(single) = serde_json::from_value::<v2::VerifyReply>(val.clone())
+        && let Ok(single) = <v2::VerifyReply as serde::Deserialize>::deserialize(&val)
         && !single.digest.digest.is_empty()
     {
         out.push(ProofEntry {
@@ -997,14 +1001,32 @@ fn verify_hex_merkle_proof(
         .map_err(|err| format!("server returned invalid Merkle proof for {digest_hex}: {err}"))
 }
 
+fn read_bounded_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let f = File::open(path).map_err(|err| err.to_string())?;
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    f.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(buf)
+}
+
 fn ensure_http_ok(resp: &HttpResponse) -> Result<(), String> {
     if resp.status == 200 {
         return Ok(());
     }
     if let Some(msg) = extract_json_error(&resp.body) {
-        return Err(format!("HTTP {}: {msg}", resp.status));
+        let safe = sanitize_error_body(msg.as_bytes(), MAX_HTTP_ERROR_BODY_CHARS);
+        if !safe.is_empty() {
+            return Err(format!("HTTP {}: {safe}", resp.status));
+        }
     }
-    let text = String::from_utf8_lossy(&resp.body).trim().to_string();
+    let text = sanitize_error_body(&resp.body, MAX_HTTP_ERROR_BODY_CHARS);
     if text.is_empty() {
         Err(format!("HTTP {}", resp.status_text))
     } else {
@@ -1068,19 +1090,19 @@ fn load_dcrtime_conf(opts: &mut DcrtimeArgs) -> Result<(), String> {
         }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
+            let val = dcrtime_api::parse_ini_value(v, key != "apitoken");
             match key.as_str() {
                 "apitoken" if opts.api_token.is_none() => {
-                    opts.api_token = Some(val.to_string());
+                    opts.api_token = Some(val);
                 }
                 "host" if opts.host.is_none() => {
-                    opts.host = Some(val.to_string());
+                    opts.host = Some(val);
                 }
                 "port" if opts.port.is_none() => {
-                    opts.port = Some(val.to_string());
+                    opts.port = Some(val);
                 }
                 "cert" if opts.cert_path.is_none() => {
-                    opts.cert_path = Some(clean_and_expand_path(val));
+                    opts.cert_path = Some(clean_and_expand_path(&val));
                 }
                 _ => {}
             }
@@ -1531,6 +1553,69 @@ mod tests {
         assert_eq!(
             build_base_url("time.decred.org", "49152"),
             "https://time.decred.org:49152"
+        );
+    }
+
+    #[test]
+    fn load_dcrtime_conf_matches_shared_ini_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("dcrtime.conf");
+        fs::write(
+            &conf,
+            "apitoken=tok #preserve-me'\n\
+             host=127.0.0.1 # inline comment\n\
+             port=\"59152\"\n",
+        )
+        .unwrap();
+
+        let mut opts = DcrtimeArgs {
+            config_file: Some(conf),
+            ..DcrtimeArgs::default()
+        };
+        load_dcrtime_conf(&mut opts).expect("load conf");
+        assert_eq!(opts.api_token.as_deref(), Some("tok #preserve-me'"));
+        assert_eq!(opts.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(opts.port.as_deref(), Some("59152"));
+    }
+
+    #[test]
+    fn ensure_http_ok_sanitizes_ansi_and_truncates_and_proof_read_is_bounded() {
+        let raw_resp = HttpResponse {
+            status: 500,
+            status_text: "500 Internal Server Error".to_string(),
+            content_type: "text/plain".to_string(),
+            body: format!("\x1b[31m{}\x1b[0m", "X".repeat(2048)).into_bytes(),
+        };
+        let err = ensure_http_ok(&raw_resp).expect_err("500 must error");
+        assert!(!err.contains('\x1b'), "ANSI escape leaked: {err:?}");
+        assert!(
+            err.len() < 600,
+            "error body not truncated: len={}",
+            err.len()
+        );
+
+        let json_resp = HttpResponse {
+            status: 400,
+            status_text: "400 Bad Request".to_string(),
+            content_type: "application/json".to_string(),
+            body: format!("{{\"error\":\"\\u001b[31m{}\"}}", "Y".repeat(2048)).into_bytes(),
+        };
+        let jerr = ensure_http_ok(&json_resp).expect_err("400 must error");
+        assert!(!jerr.contains('\x1b'), "JSON ANSI escape leaked: {jerr:?}");
+        assert!(
+            jerr.len() < 600,
+            "JSON error not truncated: len={}",
+            jerr.len()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        fs::write(&big, vec![b'a'; 64]).unwrap();
+        let read_err = read_bounded_file(big.to_str().unwrap(), 32)
+            .expect_err("file exceeding bound must fail");
+        assert!(
+            read_err.contains("exceeds maximum allowed size"),
+            "{read_err}"
         );
     }
 }

@@ -15,7 +15,10 @@ use redb::{ReadableDatabase as _, ReadableTable as _};
 use serde::{Deserialize, Serialize};
 
 use crate::redb_store::{BUCKET_DIGESTS, BUCKETS, FLUSH_RECORDS, GLOBAL_DIGESTS, RedbBackend};
-use crate::{FlushRecord, StoreError, deserialize_hash_flexible, serialize_hash_bytes};
+use crate::{
+    FlushRecord, StoreError, decode_flush_record, deserialize_hash_flexible, encode_flush_record,
+    serialize_hash_bytes,
+};
 
 /// Record type tag for per-bucket digest entries.
 pub const RECORD_TYPE_DIGEST_RECEIVED: &str = "digest";
@@ -169,8 +172,7 @@ impl RedbBackend {
                 .get(ts)
                 .map_err(|err| StoreError::Internal(format!("read flush record: {err}")))?
             {
-                let fr: FlushRecord = serde_json::from_slice(raw_fr.value())
-                    .map_err(|err| StoreError::Internal(format!("decode flush record: {err}")))?;
+                let fr = decode_flush_record(raw_fr.value())?;
                 if verbose {
                     write_flush_record_human(writer, &fr)
                         .map_err(|err| StoreError::Internal(format!("write dump: {err}")))?;
@@ -262,14 +264,13 @@ impl RedbBackend {
             return Ok(0);
         }
 
-        let chained: Box<dyn Read> = if first_line.starts_with("=== Root:") {
+        let mut stream_reader: Box<dyn BufRead> = if first_line.starts_with("=== Root:") {
             Box::new(buf_reader)
         } else {
-            Box::new(std::io::Cursor::new(first_line.into_bytes()).chain(buf_reader))
+            Box::new(BufReader::new(
+                std::io::Cursor::new(first_line.into_bytes()).chain(buf_reader),
+            ))
         };
-
-        let mut stream =
-            serde_json::Deserializer::from_reader(chained).into_iter::<serde_json::Value>();
 
         let wtx = self
             .db()
@@ -290,11 +291,12 @@ impl RedbBackend {
                 .open_table(GLOBAL_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open global_digests: {err}")))?;
 
-            while let Some(header_val) = stream.next() {
-                let header_val = header_val
-                    .map_err(|err| StoreError::Internal(format!("decode RecordType: {err}")))?;
-                let rt: RecordType = serde_json::from_value(header_val)
-                    .map_err(|err| StoreError::Internal(format!("parse RecordType: {err}")))?;
+            while skip_json_ws(&mut *stream_reader)? {
+                let rt: RecordType = {
+                    let mut de = serde_json::Deserializer::from_reader(&mut *stream_reader);
+                    RecordType::deserialize(&mut de)
+                        .map_err(|err| StoreError::Internal(format!("decode RecordType: {err}")))?
+                };
                 if rt.version != RECORD_TYPE_VERSION {
                     return Err(StoreError::Internal(format!(
                         "unknown version {}",
@@ -302,22 +304,21 @@ impl RedbBackend {
                     )));
                 }
 
-                let payload_val = stream
-                    .next()
-                    .ok_or_else(|| {
-                        StoreError::Internal(format!(
-                            "unexpected EOF after RecordType {}",
-                            rt.record_type
-                        ))
-                    })?
-                    .map_err(|err| StoreError::Internal(format!("decode record payload: {err}")))?;
+                if !skip_json_ws(&mut *stream_reader)? {
+                    return Err(StoreError::Internal(format!(
+                        "unexpected EOF after RecordType {}",
+                        rt.record_type
+                    )));
+                }
 
                 match rt.record_type.as_str() {
                     RECORD_TYPE_DIGEST_RECEIVED => {
-                        let dr: DigestReceived =
-                            serde_json::from_value(payload_val).map_err(|err| {
+                        let dr: DigestReceived = {
+                            let mut de = serde_json::Deserializer::from_reader(&mut *stream_reader);
+                            DigestReceived::deserialize(&mut de).map_err(|err| {
                                 StoreError::Internal(format!("parse DigestReceived: {err}"))
-                            })?;
+                            })?
+                        };
                         if dr.timestamp <= 0 {
                             return Err(StoreError::Internal(format!(
                                 "invalid timestamp: {}",
@@ -337,10 +338,12 @@ impl RedbBackend {
                             })?;
                     }
                     RECORD_TYPE_FLUSH_RECORD => {
-                        let fr_json: FlushRecordJson = serde_json::from_value(payload_val)
-                            .map_err(|err| {
+                        let fr_json: FlushRecordJson = {
+                            let mut de = serde_json::Deserializer::from_reader(&mut *stream_reader);
+                            FlushRecordJson::deserialize(&mut de).map_err(|err| {
                                 StoreError::Internal(format!("parse FlushRecordJSON: {err}"))
-                            })?;
+                            })?
+                        };
                         if fr_json.timestamp <= 0 {
                             return Err(StoreError::Internal(format!(
                                 "invalid flush timestamp: {}",
@@ -359,9 +362,7 @@ impl RedbBackend {
                             confirmations: fr_json.confirmations,
                             server_timestamp: fr_json.timestamp,
                         };
-                        let encoded = serde_json::to_vec(&fr).map_err(|err| {
-                            StoreError::Internal(format!("encode FlushRecord: {err}"))
-                        })?;
+                        let encoded = encode_flush_record(&fr)?;
                         buckets_tbl
                             .insert(fr_json.timestamp, ())
                             .map_err(|err| StoreError::Internal(format!("insert bucket: {err}")))?;
@@ -372,10 +373,18 @@ impl RedbBackend {
                             })?;
                     }
                     RECORD_TYPE_DIGEST_RECEIVED_GLOBAL => {
-                        let dr: DigestReceived =
-                            serde_json::from_value(payload_val).map_err(|err| {
+                        let dr: DigestReceived = {
+                            let mut de = serde_json::Deserializer::from_reader(&mut *stream_reader);
+                            DigestReceived::deserialize(&mut de).map_err(|err| {
                                 StoreError::Internal(format!("parse global DigestReceived: {err}"))
-                            })?;
+                            })?
+                        };
+                        if dr.timestamp <= 0 {
+                            return Err(StoreError::Internal(format!(
+                                "invalid global timestamp: {}",
+                                dr.timestamp
+                            )));
+                        }
                         let hash = decode_sha256_hex(&dr.digest).map_err(|err| {
                             StoreError::Internal(format!(
                                 "invalid global digest {}: {err}",
@@ -399,5 +408,26 @@ impl RedbBackend {
             .map_err(|err| StoreError::Internal(format!("commit restore tx: {err}")))?;
         self.sync_indexes_and_caches()?;
         Ok(restored_records)
+    }
+}
+
+/// Consumes leading ASCII JSON whitespace from `reader`, returning `Ok(true)`
+/// if another non-whitespace byte is available or `Ok(false)` on clean EOF.
+fn skip_json_ws<R: BufRead + ?Sized>(reader: &mut R) -> Result<bool, StoreError> {
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|err| StoreError::Internal(format!("read restore stream: {err}")))?;
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        let ws_len = buf
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if ws_len == 0 {
+            return Ok(true);
+        }
+        reader.consume(ws_len);
     }
 }

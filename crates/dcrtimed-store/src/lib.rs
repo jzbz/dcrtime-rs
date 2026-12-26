@@ -45,6 +45,8 @@ pub enum StoreError {
     TryAgainLater,
     /// Invalid caller parameter (e.g. `n > max_digests`).
     InvalidRequest(String),
+    /// Requested response would exceed the configured size limit (HTTP 413).
+    PayloadTooLarge,
     /// Persistent storage, wallet, or serialization error.
     Internal(String),
 }
@@ -53,6 +55,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TryAgainLater => f.write_str("busy, try again later"),
+            Self::PayloadTooLarge => f.write_str("response exceeds maximum allowed size"),
             Self::InvalidRequest(msg) | Self::Internal(msg) => f.write_str(msg),
         }
     }
@@ -115,6 +118,185 @@ pub(crate) fn deserialize_hash_flexible<'de, D: Deserializer<'de>>(
     }
 
     deserializer.deserialize_any(HashVisitor)
+}
+
+/// Leading version byte for compact binary `FLUSH_RECORDS` values (distinct
+/// from JSON's leading `{` = `0x7b`, allowing seamless backward-compatible
+/// reading of legacy JSON records).
+pub(crate) const FLUSH_RECORD_BIN_V1: u8 = 0x01;
+const FLUSH_RECORD_BIN_HEADER_LEN: usize = 1 + 32 + 32 + 8 + 8 + 8 + 1 + 4 + 4;
+
+/// Encodes a [`FlushRecord`] in compact binary v1 format (`98 + 32 * n` bytes).
+pub(crate) fn encode_flush_record(fr: &FlushRecord) -> Result<Vec<u8>, StoreError> {
+    let count = u32::try_from(fr.hashes.len())
+        .map_err(|_| StoreError::Internal("flush record exceeds u32 digest limit".to_string()))?;
+    let hashes_bytes = fr
+        .hashes
+        .len()
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(FLUSH_RECORD_BIN_HEADER_LEN))
+        .ok_or_else(|| StoreError::Internal("flush record size overflow".to_string()))?;
+    let mut out = Vec::with_capacity(hashes_bytes);
+    out.push(FLUSH_RECORD_BIN_V1);
+    out.extend_from_slice(&fr.root);
+    out.extend_from_slice(&fr.tx.0);
+    out.extend_from_slice(&fr.chain_timestamp.to_le_bytes());
+    out.extend_from_slice(&fr.flush_timestamp.to_le_bytes());
+    out.extend_from_slice(&fr.server_timestamp.to_le_bytes());
+    match fr.confirmations {
+        Some(c) => {
+            out.push(1);
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&0i32.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&count.to_le_bytes());
+    for h in &fr.hashes {
+        out.extend_from_slice(h);
+    }
+    Ok(out)
+}
+
+/// Decodes a [`FlushRecord`] from either compact binary v1 format or legacy
+/// JSON format.
+pub(crate) fn decode_flush_record(raw: &[u8]) -> Result<FlushRecord, StoreError> {
+    if raw.first() != Some(&FLUSH_RECORD_BIN_V1) {
+        return serde_json::from_slice::<FlushRecord>(raw)
+            .map_err(|err| StoreError::Internal(format!("decode flush_record: {err}")));
+    }
+    if raw.len() < FLUSH_RECORD_BIN_HEADER_LEN {
+        return Err(StoreError::Internal(
+            "decode flush_record: truncated binary header".to_string(),
+        ));
+    }
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&raw[1..33]);
+    let mut tx_bytes = [0u8; 32];
+    tx_bytes.copy_from_slice(&raw[33..65]);
+    let chain_timestamp =
+        i64::from_le_bytes(raw[65..73].try_into().map_err(|_| {
+            StoreError::Internal("decode flush_record: chain_timestamp".to_string())
+        })?);
+    let flush_timestamp =
+        i64::from_le_bytes(raw[73..81].try_into().map_err(|_| {
+            StoreError::Internal("decode flush_record: flush_timestamp".to_string())
+        })?);
+    let server_timestamp =
+        i64::from_le_bytes(raw[81..89].try_into().map_err(|_| {
+            StoreError::Internal("decode flush_record: server_timestamp".to_string())
+        })?);
+    let has_conf = raw[89];
+    if has_conf > 1 {
+        return Err(StoreError::Internal(
+            "decode flush_record: invalid confirmations tag".to_string(),
+        ));
+    }
+    let conf_val = i32::from_le_bytes(
+        raw[90..94]
+            .try_into()
+            .map_err(|_| StoreError::Internal("decode flush_record: confirmations".to_string()))?,
+    );
+    let confirmations = if has_conf == 1 { Some(conf_val) } else { None };
+    let count = u32::from_le_bytes(
+        raw[94..98]
+            .try_into()
+            .map_err(|_| StoreError::Internal("decode flush_record: hash count".to_string()))?,
+    );
+    let count_usize = usize::try_from(count).map_err(|_| {
+        StoreError::Internal("decode flush_record: hash count overflow".to_string())
+    })?;
+    let expected_len = count_usize
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(FLUSH_RECORD_BIN_HEADER_LEN))
+        .ok_or_else(|| {
+            StoreError::Internal("decode flush_record: expected size overflow".to_string())
+        })?;
+    if raw.len() != expected_len {
+        return Err(StoreError::Internal(format!(
+            "decode flush_record: length mismatch (got {}, expected {expected_len})",
+            raw.len()
+        )));
+    }
+    let mut hashes = Vec::with_capacity(count_usize);
+    let mut pos = FLUSH_RECORD_BIN_HEADER_LEN;
+    for _ in 0..count_usize {
+        let end = pos.saturating_add(32);
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&raw[pos..end]);
+        hashes.push(d);
+        pos = end;
+    }
+    Ok(FlushRecord {
+        root,
+        hashes,
+        tx: Hash(tx_bytes),
+        chain_timestamp,
+        flush_timestamp,
+        confirmations,
+        server_timestamp,
+    })
+}
+
+/// Returns the digest count of a binary v1 `FLUSH_RECORDS` entry in `O(1)`
+/// without decoding its digest array (returns `None` for legacy JSON entries).
+pub(crate) fn peek_flush_record_digest_count(raw: &[u8]) -> Option<usize> {
+    if raw.first() != Some(&FLUSH_RECORD_BIN_V1) || raw.len() < FLUSH_RECORD_BIN_HEADER_LEN {
+        return None;
+    }
+    let count = u32::from_le_bytes(raw[94..98].try_into().ok()?);
+    usize::try_from(count).ok()
+}
+
+/// Outcome of [`finalize_flush_record_bytes`].
+pub(crate) enum FinalizeFlushOutcome {
+    /// Stored record's transaction hash did not match `expected_tx`.
+    TxMismatch,
+    /// Record was already finalized with the returned `chain_timestamp`.
+    AlreadyFinalized(i64),
+    /// Record was updated in place; persist the returned bytes and timestamp.
+    Updated(Vec<u8>, i64),
+}
+
+/// Updates `chain_timestamp` on a stored `FLUSH_RECORDS` payload if its `tx`
+/// matches `expected_tx` and its current `chain_timestamp == 0`.
+///
+/// For binary v1 records this updates the 8-byte header field directly without
+/// decoding or re-encoding the digest list.
+pub(crate) fn finalize_flush_record_bytes(
+    raw: &[u8],
+    expected_tx: Hash,
+    chain_timestamp: i64,
+) -> Result<FinalizeFlushOutcome, StoreError> {
+    if raw.first() == Some(&FLUSH_RECORD_BIN_V1) && raw.len() >= FLUSH_RECORD_BIN_HEADER_LEN {
+        if &raw[33..65] != expected_tx.0.as_slice() {
+            return Ok(FinalizeFlushOutcome::TxMismatch);
+        }
+        let existing_ts = i64::from_le_bytes(
+            raw[65..73]
+                .try_into()
+                .map_err(|_| StoreError::Internal("decode flush_record: chain_ts".to_string()))?,
+        );
+        if existing_ts != 0 {
+            return Ok(FinalizeFlushOutcome::AlreadyFinalized(existing_ts));
+        }
+        let mut updated = raw.to_vec();
+        updated[65..73].copy_from_slice(&chain_timestamp.to_le_bytes());
+        return Ok(FinalizeFlushOutcome::Updated(updated, chain_timestamp));
+    }
+
+    let mut fr = decode_flush_record(raw)?;
+    if fr.tx != expected_tx {
+        return Ok(FinalizeFlushOutcome::TxMismatch);
+    }
+    if fr.chain_timestamp != 0 {
+        return Ok(FinalizeFlushOutcome::AlreadyFinalized(fr.chain_timestamp));
+    }
+    fr.chain_timestamp = chain_timestamp;
+    let payload = encode_flush_record(&fr)?;
+    Ok(FinalizeFlushOutcome::Updated(payload, chain_timestamp))
 }
 
 /// Anchored collection flush metadata stored in `FLUSH_RECORDS`.
@@ -267,6 +449,25 @@ pub trait Backend: Send + Sync {
     ///
     /// Returns [`StoreError`] on database or wallet I/O failure.
     fn get_timestamps(&self, timestamps: &[i64]) -> Result<Vec<TimestampResult>, StoreError>;
+
+    /// Looks up collection membership and anchor details for `timestamps`,
+    /// failing fast with [`StoreError::PayloadTooLarge`] before cloning or
+    /// loading digests once the estimated JSON response size exceeds
+    /// `max_response_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] when the response would exceed
+    /// `max_response_bytes`, or another [`StoreError`] on database or wallet
+    /// failure.
+    fn get_timestamps_bounded(
+        &self,
+        timestamps: &[i64],
+        max_response_bytes: usize,
+    ) -> Result<Vec<TimestampResult>, StoreError> {
+        let _ = max_response_bytes;
+        self.get_timestamps(timestamps)
+    }
 
     /// Returns the `n` most recent digests (newest bucket first).
     ///

@@ -37,6 +37,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -46,7 +47,11 @@ use crate::config::{Config, ServerLimits};
 use crate::logging::{Level, Logger, Subsystem};
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const SMALL_REQUEST_BODY_BYTES: usize = 64 * 1024;
+const MAX_FORM_REQUEST_BODY_BYTES: usize = 256 * 1024;
+const MAX_SMALL_GET_BODY_BYTES: usize = 4 * 1024;
 const MAX_IN_FLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IN_FLIGHT_SMALL_BODY_BYTES: usize = 32 * 1024 * 1024;
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 16;
 const MAX_API_TOKEN_BYTES: usize = 4096;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -105,7 +110,7 @@ async fn wait_until_idle_timeout(
 enum ServerMode {
     Store {
         backend: Arc<dyn Backend>,
-        api_tokens: Vec<String>,
+        api_token_hashes: Vec<[u8; 32]>,
     },
     Proxy {
         store_host: String,
@@ -118,6 +123,7 @@ struct AppState {
     mode: ServerMode,
     limits: ServerLimits,
     in_flight_requests: Arc<Semaphore>,
+    small_body_bytes_semaphore: Arc<Semaphore>,
     body_bytes_semaphore: Arc<Semaphore>,
     logger: Arc<Logger>,
 }
@@ -205,10 +211,11 @@ impl DcrtimedServer {
                     cfg.confirmations
                 ),
             );
+            let api_token_hashes = cfg.api_tokens.iter().map(|t| hash_api_token(t)).collect();
             (
                 ServerMode::Store {
                     backend: Arc::clone(&backend),
-                    api_tokens: cfg.api_tokens.clone(),
+                    api_token_hashes,
                 },
                 Some(backend),
             )
@@ -229,6 +236,9 @@ impl DcrtimedServer {
         }
 
         let max_conns = cfg.server_limits.max_connections.max(1);
+        let small_body_budget = max_conns
+            .saturating_mul(SMALL_REQUEST_BODY_BYTES)
+            .min(MAX_IN_FLIGHT_SMALL_BODY_BYTES);
         let body_budget = max_conns
             .saturating_mul(MAX_REQUEST_BODY_BYTES)
             .min(MAX_IN_FLIGHT_BODY_BYTES);
@@ -237,6 +247,7 @@ impl DcrtimedServer {
             mode,
             limits: cfg.server_limits.clone(),
             in_flight_requests: Arc::new(Semaphore::new(max_conns)),
+            small_body_bytes_semaphore: Arc::new(Semaphore::new(small_body_budget)),
             body_bytes_semaphore: Arc::new(Semaphore::new(body_budget)),
             logger: Arc::clone(&logger),
         });
@@ -281,10 +292,7 @@ impl DcrtimedServer {
                                             return;
                                         }
                                         let tls_res = tokio::select! {
-                                            changed = conn_rx.changed() => {
-                                                if changed.is_err() || *conn_rx.borrow() {
-                                                    return;
-                                                }
+                                            _ = conn_rx.changed() => {
                                                 return;
                                             }
                                             res = tokio::time::timeout(
@@ -644,42 +652,98 @@ enum BodyReadError {
     TooLarge,
     MemoryBudgetExceeded,
     ReadFailed,
+    TimedOut,
+}
+
+struct HeldBodyPermits {
+    _small: Option<OwnedSemaphorePermit>,
+    _large: Option<OwnedSemaphorePermit>,
+}
+
+fn max_body_bytes_for_route(method: &Method, path: &str) -> usize {
+    if *method == Method::GET {
+        return MAX_SMALL_GET_BODY_BYTES;
+    }
+    match path {
+        v1::TIMESTAMP_ROUTE
+        | "/v1/timestamp"
+        | v1::VERIFY_ROUTE
+        | "/v1/verify"
+        | v2::TIMESTAMP_BATCH_ROUTE
+        | v2::VERIFY_BATCH_ROUTE => MAX_REQUEST_BODY_BYTES,
+        v2::TIMESTAMP_ROUTE | v2::VERIFY_ROUTE => MAX_FORM_REQUEST_BODY_BYTES,
+        v1::STATUS_ROUTE | v1::STATUS_ALT_ROUTE | v2::STATUS_ROUTE | v2::LAST_DIGESTS_ROUTE => {
+            SMALL_REQUEST_BODY_BYTES
+        }
+        _ => MAX_SMALL_GET_BODY_BYTES,
+    }
+}
+
+fn acquire_merged_permit(
+    slot: &mut Option<OwnedSemaphorePermit>,
+    sem: &Arc<Semaphore>,
+    bytes: usize,
+) -> Result<(), BodyReadError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let permits = u32::try_from(bytes).map_err(|_| BodyReadError::TooLarge)?;
+    let permit = Arc::clone(sem)
+        .try_acquire_many_owned(permits)
+        .map_err(|_| BodyReadError::MemoryBudgetExceeded)?;
+    match slot {
+        Some(existing) => existing.merge(permit),
+        None => *slot = Some(permit),
+    }
+    Ok(())
 }
 
 async fn read_body_with_budget(
     mut body: Incoming,
     max_bytes: usize,
-    budget: &Arc<Semaphore>,
-) -> Result<(Bytes, Option<OwnedSemaphorePermit>), BodyReadError> {
+    small_budget: &Arc<Semaphore>,
+    large_budget: &Arc<Semaphore>,
+    frame_timeout: Duration,
+) -> Result<(Bytes, HeldBodyPermits), BodyReadError> {
     let mut buf = Vec::new();
-    let mut held_permit: Option<OwnedSemaphorePermit> = None;
+    let mut small_permit: Option<OwnedSemaphorePermit> = None;
+    let mut large_permit: Option<OwnedSemaphorePermit> = None;
 
-    while let Some(frame_res) = body.frame().await {
+    loop {
+        let next_frame = tokio::time::timeout(frame_timeout, body.frame())
+            .await
+            .map_err(|_| BodyReadError::TimedOut)?;
+        let Some(frame_res) = next_frame else {
+            break;
+        };
         let frame = frame_res.map_err(|_| BodyReadError::ReadFailed)?;
         if let Ok(data) = frame.into_data() {
             if data.is_empty() {
                 continue;
             }
-            let next_len = buf
-                .len()
+            let prev_len = buf.len();
+            let next_len = prev_len
                 .checked_add(data.len())
                 .ok_or(BodyReadError::TooLarge)?;
             if next_len > max_bytes {
                 return Err(BodyReadError::TooLarge);
             }
-            let chunk_permits = u32::try_from(data.len()).map_err(|_| BodyReadError::TooLarge)?;
-            let permit = Arc::clone(budget)
-                .try_acquire_many_owned(chunk_permits)
-                .map_err(|_| BodyReadError::MemoryBudgetExceeded)?;
-            match &mut held_permit {
-                Some(existing) => existing.merge(permit),
-                None => held_permit = Some(permit),
-            }
+            let small_remaining = SMALL_REQUEST_BODY_BYTES.saturating_sub(prev_len);
+            let small_portion = data.len().min(small_remaining);
+            let large_portion = data.len().saturating_sub(small_portion);
+            acquire_merged_permit(&mut small_permit, small_budget, small_portion)?;
+            acquire_merged_permit(&mut large_permit, large_budget, large_portion)?;
             buf.extend_from_slice(&data);
         }
     }
 
-    Ok((Bytes::from(buf), held_permit))
+    Ok((
+        Bytes::from(buf),
+        HeldBodyPermits {
+            _small: small_permit,
+            _large: large_permit,
+        },
+    ))
 }
 
 async fn handle_request(
@@ -706,9 +770,21 @@ async fn handle_request(
         return add_cors(json_error(StatusCode::SERVICE_UNAVAILABLE, "server busy"));
     };
 
+    let route_max_bytes = max_body_bytes_for_route(&method, path);
+    let frame_timeout = state
+        .limits
+        .tls_handshake_timeout
+        .min(state.limits.body_read_timeout);
+
     let (body_bytes, _body_permit) = match tokio::time::timeout(
         state.limits.body_read_timeout,
-        read_body_with_budget(body, MAX_REQUEST_BODY_BYTES, &state.body_bytes_semaphore),
+        read_body_with_budget(
+            body,
+            route_max_bytes,
+            &state.small_body_bytes_semaphore,
+            &state.body_bytes_semaphore,
+            frame_timeout,
+        ),
     )
     .await
     {
@@ -731,7 +807,7 @@ async fn handle_request(
                 "failed to read request body",
             ));
         }
-        Err(_) => {
+        Ok(Err(BodyReadError::TimedOut)) | Err(_) => {
             return add_cors(json_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "request body read timed out",
@@ -810,6 +886,7 @@ async fn route_request(
             handle_proxy_request(
                 store_host,
                 client,
+                &state.logger,
                 method,
                 path,
                 query,
@@ -821,12 +898,13 @@ async fn route_request(
         }
         ServerMode::Store {
             backend,
-            api_tokens,
+            api_token_hashes,
         } => {
             handle_store_request(
                 Arc::clone(backend),
-                api_tokens,
+                api_token_hashes,
                 &state.limits,
+                &state.logger,
                 method,
                 path,
                 query,
@@ -841,6 +919,7 @@ async fn route_request(
 async fn handle_proxy_request(
     store_host: &str,
     client: &AsyncHttpClient,
+    logger: &Logger,
     method: Method,
     path: &str,
     query: &str,
@@ -875,7 +954,7 @@ async fn handle_proxy_request(
             } else {
                 Some(content_type)
             };
-            forward_upstream(client, method, &url, ct, xff, body).await
+            forward_upstream(client, logger, method, &url, ct, xff, body).await
         }
         // API v2 single-digest form endpoints (Bug #2 fix: preserve method + URL-encode id/digest/timestamp)
         v2::TIMESTAMP_ROUTE => {
@@ -884,7 +963,7 @@ async fn handle_proxy_request(
             }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest"]) {
                 Ok(p) => p,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
             };
             let mut forward_pairs: Vec<(&str, &str)> = Vec::new();
             if let Some(id) = v2::form_get(&pairs, "id") {
@@ -900,11 +979,12 @@ async fn handle_proxy_request(
                 } else {
                     format!("{base}{path}?{encoded}")
                 };
-                forward_upstream(client, Method::GET, &url, None, xff, Bytes::new()).await
+                forward_upstream(client, logger, Method::GET, &url, None, xff, Bytes::new()).await
             } else {
                 let url = format!("{base}{path}");
                 forward_upstream(
                     client,
+                    logger,
                     Method::POST,
                     &url,
                     Some("application/x-www-form-urlencoded"),
@@ -920,7 +1000,7 @@ async fn handle_proxy_request(
             }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest", "timestamp"]) {
                 Ok(p) => p,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
             };
             let mut forward_pairs: Vec<(&str, &str)> = Vec::new();
             if let Some(id) = v2::form_get(&pairs, "id") {
@@ -939,11 +1019,12 @@ async fn handle_proxy_request(
                 } else {
                     format!("{base}{path}?{encoded}")
                 };
-                forward_upstream(client, Method::GET, &url, None, xff, Bytes::new()).await
+                forward_upstream(client, logger, Method::GET, &url, None, xff, Bytes::new()).await
             } else {
                 let url = format!("{base}{path}");
                 forward_upstream(
                     client,
+                    logger,
                     Method::POST,
                     &url,
                     Some("application/x-www-form-urlencoded"),
@@ -959,6 +1040,7 @@ async fn handle_proxy_request(
 
 async fn forward_upstream(
     client: &AsyncHttpClient,
+    logger: &Logger,
     method: Method,
     url: &str,
     content_type: Option<&str>,
@@ -966,7 +1048,7 @@ async fn forward_upstream(
     body: Bytes,
 ) -> Response<Full<Bytes>> {
     match client
-        .send(method, url, content_type, Some(xff), body)
+        .send_bytes(method.clone(), url, content_type, Some(xff), body)
         .await
     {
         Ok(up) => {
@@ -975,18 +1057,27 @@ async fn forward_upstream(
             if !up.content_type.is_empty() {
                 builder = builder.header(header::CONTENT_TYPE, up.content_type);
             }
-            builder
-                .body(Full::new(Bytes::from(up.body)))
-                .unwrap_or_else(|_| json_error(StatusCode::BAD_GATEWAY, "proxy build error"))
+            builder.body(Full::new(up.body)).unwrap_or_else(|_| {
+                json_error(StatusCode::BAD_GATEWAY, "upstream store unavailable")
+            })
         }
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, &format!("store error: {err}")),
+        Err(err) => {
+            let redacted = url.split('?').next().unwrap_or(url);
+            logger.error(
+                Subsystem::Dcrt,
+                &format!("Upstream proxy error ({method} {redacted}): {err}"),
+            );
+            json_error(StatusCode::BAD_GATEWAY, "upstream store unavailable")
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_store_request(
     backend: Arc<dyn Backend>,
-    api_tokens: &[String],
+    api_token_hashes: &[[u8; 32]],
     limits: &ServerLimits,
+    logger: &Logger,
     method: Method,
     path: &str,
     query: &str,
@@ -1056,11 +1147,8 @@ async fn handle_store_request(
                         limits.max_response_body_bytes,
                     )
                 }
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v1::VERIFY_ROUTE | "/v1/verify" => {
@@ -1097,6 +1185,7 @@ async fn handle_store_request(
             };
             let (unique_digests, digest_indices) = dedup_with_indices(&raw_digests);
             let (unique_timestamps, ts_indices) = dedup_with_indices(&req.timestamps);
+            let max_resp_bytes = limits.max_response_body_bytes;
             let res = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
                 let d_res = if unique_digests.is_empty() {
                     Vec::new()
@@ -1106,7 +1195,7 @@ async fn handle_store_request(
                 let t_res = if unique_timestamps.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get_timestamps(&unique_timestamps)?
+                    backend.get_timestamps_bounded(&unique_timestamps, max_resp_bytes)?
                 };
                 Ok((d_res, t_res))
             })
@@ -1137,18 +1226,15 @@ async fn handle_store_request(
                         limits.max_response_body_bytes,
                     )
                 }
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v1::WALLET_BALANCE_ROUTE => {
             if method != Method::GET {
                 return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             }
-            if !check_api_token(query, api_tokens) {
+            if !check_api_token(query, api_token_hashes) {
                 return unauthorized_token_response();
             }
             let res = tokio::task::spawn_blocking(move || backend.get_balance()).await;
@@ -1158,11 +1244,8 @@ async fn handle_store_request(
                     spendable: bal.spendable,
                     unconfirmed: bal.unconfirmed,
                 }),
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v1::LAST_ANCHOR_ROUTE => {
@@ -1177,11 +1260,8 @@ async fn handle_store_request(
                     block_hash: last.block_hash,
                     block_height: last.block_height,
                 }),
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
 
@@ -1223,7 +1303,7 @@ async fn handle_store_request(
             }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest"]) {
                 Ok(p) => p,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
             };
             let id = v2::form_get(&pairs, "id").unwrap_or("").to_string();
             let digest_hex = v2::form_get(&pairs, "digest").unwrap_or("").trim();
@@ -1249,11 +1329,8 @@ async fn handle_store_request(
                         result: code,
                     })
                 }
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v2::TIMESTAMP_BATCH_ROUTE => {
@@ -1296,11 +1373,8 @@ async fn handle_store_request(
                         limits.max_response_body_bytes,
                     )
                 }
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v2::VERIFY_ROUTE => {
@@ -1309,7 +1383,7 @@ async fn handle_store_request(
             }
             let pairs = match parse_form_params_keys(query, &body, &["id", "digest", "timestamp"]) {
                 Ok(p) => p,
-                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err.to_string()),
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, &err),
             };
             let id = v2::form_get(&pairs, "id").unwrap_or("").to_string();
             let digest_opt = v2::form_get(&pairs, "digest")
@@ -1337,19 +1411,19 @@ async fn handle_store_request(
                                 limits.max_response_body_bytes,
                             )
                         }
-                        Ok(Err(err)) => store_err_response(err),
-                        Err(err) => json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("backend task failed: {err}"),
-                        ),
+                        Ok(Err(err)) => store_err_response(err, logger),
+                        Err(err) => backend_join_err_response(err, logger),
                     }
                 }
                 (None, Some(ts_str)) => {
                     let Ok(ts) = ts_str.parse::<i64>() else {
                         return json_error(StatusCode::BAD_REQUEST, "invalid timestamp");
                     };
-                    let res =
-                        tokio::task::spawn_blocking(move || backend.get_timestamps(&[ts])).await;
+                    let max_resp_bytes = limits.max_response_body_bytes;
+                    let res = tokio::task::spawn_blocking(move || {
+                        backend.get_timestamps_bounded(&[ts], max_resp_bytes)
+                    })
+                    .await;
                     match res {
                         Ok(Ok(mut list)) => {
                             if let Some(first) = list.first()
@@ -1371,11 +1445,8 @@ async fn handle_store_request(
                                 limits.max_response_body_bytes,
                             )
                         }
-                        Ok(Err(err)) => store_err_response(err),
-                        Err(err) => json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("backend task failed: {err}"),
-                        ),
+                        Ok(Err(err)) => store_err_response(err, logger),
+                        Err(err) => backend_join_err_response(err, logger),
                     }
                 }
                 (Some(_), Some(_)) => json_error(
@@ -1422,6 +1493,7 @@ async fn handle_store_request(
             };
             let (unique_digests, digest_indices) = dedup_with_indices(&raw_digests);
             let (unique_timestamps, ts_indices) = dedup_with_indices(&req.timestamps);
+            let max_resp_bytes = limits.max_response_body_bytes;
             let res = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
                 let d_res = if unique_digests.is_empty() {
                     Vec::new()
@@ -1431,7 +1503,7 @@ async fn handle_store_request(
                 let t_res = if unique_timestamps.is_empty() {
                     Vec::new()
                 } else {
-                    backend.get_timestamps(&unique_timestamps)?
+                    backend.get_timestamps_bounded(&unique_timestamps, max_resp_bytes)?
                 };
                 Ok((d_res, t_res))
             })
@@ -1462,18 +1534,15 @@ async fn handle_store_request(
                         limits.max_response_body_bytes,
                     )
                 }
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v2::WALLET_BALANCE_ROUTE => {
             if method != Method::GET {
                 return json_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
             }
-            if !check_api_token(query, api_tokens) {
+            if !check_api_token(query, api_token_hashes) {
                 return unauthorized_token_response();
             }
             let res = tokio::task::spawn_blocking(move || backend.get_balance()).await;
@@ -1483,11 +1552,8 @@ async fn handle_store_request(
                     spendable: bal.spendable,
                     unconfirmed: bal.unconfirmed,
                 }),
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v2::LAST_ANCHOR_ROUTE => {
@@ -1502,11 +1568,8 @@ async fn handle_store_request(
                     block_hash: last.block_hash,
                     block_height: last.block_height,
                 }),
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         v2::LAST_DIGESTS_ROUTE => {
@@ -1551,11 +1614,8 @@ async fn handle_store_request(
                     },
                     limits.max_response_body_bytes,
                 ),
-                Ok(Err(err)) => store_err_response(err),
-                Err(err) => json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("backend task failed: {err}"),
-                ),
+                Ok(Err(err)) => store_err_response(err, logger),
+                Err(err) => backend_join_err_response(err, logger),
             }
         }
         _ => json_error(StatusCode::NOT_FOUND, "not found"),
@@ -1566,16 +1626,16 @@ fn parse_form_params_keys(
     query: &str,
     body: &[u8],
     allowed_keys: &[&str],
-) -> Result<Vec<(String, String)>, v2::FormError> {
+) -> Result<Vec<(String, String)>, String> {
     let mut pairs = v2::parse_urlencoded_form_keys(
         query,
         allowed_keys,
         v2::DEFAULT_MAX_FORM_PAIRS,
         v2::DEFAULT_MAX_FORM_DECODED_BYTES,
-    )?;
-    if !body.is_empty()
-        && let Ok(s) = std::str::from_utf8(body)
-    {
+    )
+    .map_err(|e| e.to_string())?;
+    if !body.is_empty() {
+        let s = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 in form body".to_string())?;
         let used_bytes: usize = pairs
             .iter()
             .map(|(k, v)| k.len().saturating_add(v.len()))
@@ -1586,7 +1646,8 @@ fn parse_form_params_keys(
             allowed_keys,
             v2::DEFAULT_MAX_FORM_PAIRS,
             remaining_bytes,
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         for (k, v) in body_pairs {
             if !pairs.iter().any(|(ek, _)| ek == &k) {
                 pairs.push((k, v));
@@ -1779,7 +1840,14 @@ fn hash_to_string_or_empty(h: Hash) -> String {
     }
 }
 
-fn check_api_token(query: &str, valid_tokens: &[String]) -> bool {
+fn hash_api_token(token: &str) -> [u8; 32] {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn check_api_token(query: &str, valid_token_hashes: &[[u8; 32]]) -> bool {
     let Ok(pairs) = v2::parse_urlencoded_form_keys(
         query,
         &["apitoken"],
@@ -1791,24 +1859,22 @@ fn check_api_token(query: &str, valid_tokens: &[String]) -> bool {
     let Some(candidate) = v2::form_get(&pairs, "apitoken") else {
         return false;
     };
+    let candidate_hash = hash_api_token(candidate);
     let mut matched = false;
-    for tok in valid_tokens {
-        if constant_time_eq(candidate.as_bytes(), tok.as_bytes()) {
+    for tok_hash in valid_token_hashes {
+        if constant_time_eq_32(&candidate_hash, tok_hash) {
             matched = true;
         }
     }
     matched
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn unauthorized_token_response() -> Response<Full<Bytes>> {
@@ -1819,12 +1885,27 @@ fn unauthorized_token_response() -> Response<Full<Bytes>> {
         .expect("build 401 response")
 }
 
-fn store_err_response(err: StoreError) -> Response<Full<Bytes>> {
+fn store_err_response(err: StoreError, logger: &Logger) -> Response<Full<Bytes>> {
     match err {
         StoreError::TryAgainLater => json_error(StatusCode::SERVICE_UNAVAILABLE, &err.to_string()),
         StoreError::InvalidRequest(msg) => json_error(StatusCode::BAD_REQUEST, &msg),
-        StoreError::Internal(msg) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        StoreError::PayloadTooLarge => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "response exceeds maximum allowed size",
+        ),
+        StoreError::Internal(msg) => {
+            logger.error(Subsystem::Dcrt, &format!("Store backend error: {msg}"));
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        }
     }
+}
+
+fn backend_join_err_response(
+    err: tokio::task::JoinError,
+    logger: &Logger,
+) -> Response<Full<Bytes>> {
+    logger.error(Subsystem::Dcrt, &format!("Backend task failed: {err}"));
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
 struct BoundedWriter {
@@ -2163,6 +2244,16 @@ mod tests {
                 self.ts_item_calls
                     .fetch_add(timestamps.len(), Ordering::SeqCst);
                 self.inner.get_timestamps(timestamps)
+            }
+            fn get_timestamps_bounded(
+                &self,
+                timestamps: &[i64],
+                max_response_bytes: usize,
+            ) -> Result<Vec<TimestampResult>, StoreError> {
+                self.ts_item_calls
+                    .fetch_add(timestamps.len(), Ordering::SeqCst);
+                self.inner
+                    .get_timestamps_bounded(timestamps, max_response_bytes)
             }
             fn last_digests(&self, n: i32) -> Result<Vec<GetResult>, StoreError> {
                 self.inner.last_digests(n)
@@ -2729,5 +2820,180 @@ mod tests {
             !closed_before_get_finished.load(Ordering::SeqCst),
             "shutdown() must wait for active HTTP connection tasks to finish before calling backend.close()"
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_and_store_redact_internal_errors_and_reject_non_utf8_form_bodies() {
+        struct FailingBackend;
+        impl Backend for FailingBackend {
+            fn get(&self, _digests: &[Digest]) -> Result<Vec<GetResult>, StoreError> {
+                Err(StoreError::Internal(
+                    "open /secret/local/path/dcrtime.redb: permission denied".to_string(),
+                ))
+            }
+            fn get_timestamps(
+                &self,
+                _timestamps: &[i64],
+            ) -> Result<Vec<TimestampResult>, StoreError> {
+                Err(StoreError::Internal(
+                    "secret wallet rpc failure".to_string(),
+                ))
+            }
+            fn last_digests(&self, _n: i32) -> Result<Vec<GetResult>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn put(
+                &self,
+                _hashes: &[Digest],
+            ) -> Result<(i64, Vec<dcrtimed_store::PutResult>), StoreError> {
+                Err(StoreError::Internal("secret db write error".to_string()))
+            }
+            fn do_flush(&self) -> Result<usize, StoreError> {
+                Ok(0)
+            }
+            fn dump(&self, _writer: &mut dyn io::Write, _verbose: bool) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn fsck(&self, _options: &dcrtimed_store::FsckOptions) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn get_balance(&self) -> Result<dcrtimed_store::GetBalanceResult, StoreError> {
+                Err(StoreError::Internal(
+                    "wallet host 10.9.8.7:9111 refused".to_string(),
+                ))
+            }
+            fn last_anchor(&self) -> Result<dcrtimed_store::LastAnchorResult, StoreError> {
+                Ok(dcrtimed_store::LastAnchorResult::default())
+            }
+            fn close(&self) {}
+        }
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let proxy_dir = tempfile::tempdir().unwrap();
+
+        let store_srv = DcrtimedServer::start(
+            test_config(store_dir.path(), None, None),
+            Logger::silent(),
+            Some(Arc::new(FailingBackend) as Arc<dyn Backend>),
+        )
+        .await
+        .expect("start failing store");
+        let store_addr = store_srv.addrs()[0];
+        let store_ca = fs::read(store_dir.path().join("https.cert")).unwrap();
+
+        // Bind and immediately drop a port so proxy points at an unreachable upstream.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let proxy_srv = DcrtimedServer::start(
+            test_config(
+                proxy_dir.path(),
+                Some(dead_addr.to_string()),
+                Some(store_dir.path().join("https.cert")),
+            ),
+            Logger::silent(),
+            None,
+        )
+        .await
+        .expect("start proxy");
+        let proxy_addr = proxy_srv.addrs()[0];
+        let proxy_ca = fs::read(proxy_dir.path().join("https.cert")).unwrap();
+
+        tokio::task::spawn_blocking(move || {
+            let store_cli = SyncHttpClient::new(Some(&store_ca), false).unwrap();
+            let digest_hex = encode_hex_lower(&[0xABu8; 32]);
+
+            // 1. Store 500 redacts internal paths and wallet addresses.
+            let resp_500 = store_cli
+                .get(&format!(
+                    "https://{store_addr}/v2/verify?digest={digest_hex}"
+                ))
+                .unwrap();
+            assert_eq!(resp_500.status, 500);
+            let body_500 = String::from_utf8_lossy(&resp_500.body);
+            assert!(body_500.contains("internal server error"), "{body_500}");
+            assert!(!body_500.contains("/secret/local/path"), "{body_500}");
+
+            // 2. Non-UTF-8 POST body on /v2/timestamp returns HTTP 400 instead of ignoring body.
+            let bad_utf8 = store_cli
+                .post_form(
+                    &format!("https://{store_addr}/v2/timestamp?digest={digest_hex}"),
+                    &[0xff, 0xfe],
+                )
+                .unwrap();
+            assert_eq!(bad_utf8.status, 400);
+            let body_400 = String::from_utf8_lossy(&bad_utf8.body);
+            assert!(body_400.contains("invalid UTF-8"), "{body_400}");
+
+            // 3. Route-specific body limit rejects oversized /v2/status (>64 KiB) with 413.
+            let oversized_status = vec![b' '; SMALL_REQUEST_BODY_BYTES + 1024];
+            let resp_413 = store_cli
+                .post_json(
+                    &format!("https://{store_addr}/v2/status"),
+                    &oversized_status,
+                )
+                .unwrap();
+            assert_eq!(resp_413.status, 413);
+
+            // 4. Proxy 502 redacts upstream host:port and query token.
+            let proxy_cli = SyncHttpClient::new(Some(&proxy_ca), false).unwrap();
+            let resp_502 = proxy_cli
+                .get(&format!(
+                    "https://{proxy_addr}/v2/balance?apitoken=my-secret-tok"
+                ))
+                .unwrap();
+            assert_eq!(resp_502.status, 502);
+            let body_502 = String::from_utf8_lossy(&resp_502.body);
+            assert!(
+                body_502.contains("upstream store unavailable"),
+                "{body_502}"
+            );
+            assert!(!body_502.contains(&dead_addr.to_string()), "{body_502}");
+            assert!(!body_502.contains("my-secret-tok"), "{body_502}");
+        })
+        .await
+        .unwrap();
+
+        proxy_srv.shutdown().await;
+        store_srv.shutdown().await;
+    }
+
+    #[test]
+    fn check_api_token_uses_prehashed_digests_across_lengths() {
+        let hashes = vec![
+            hash_api_token("short"),
+            hash_api_token("a-much-longer-secret-token"),
+        ];
+        assert!(check_api_token("apitoken=short", &hashes));
+        assert!(check_api_token(
+            "apitoken=a-much-longer-secret-token",
+            &hashes
+        ));
+        assert!(!check_api_token("apitoken=shor", &hashes));
+        assert!(!check_api_token("apitoken=short1", &hashes));
+        assert!(!check_api_token("", &hashes));
+    }
+
+    #[test]
+    fn small_body_pool_remains_available_when_large_body_pool_is_exhausted() {
+        let small = Arc::new(Semaphore::new(SMALL_REQUEST_BODY_BYTES * 4));
+        let large = Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES));
+
+        // Exhaust the entire large-body pool (simulating slow 8 MiB batch uploads).
+        let _exhausted = Arc::clone(&large)
+            .try_acquire_many_owned(u32::try_from(MAX_REQUEST_BODY_BYTES).unwrap())
+            .expect("exhaust large pool");
+
+        // Small request permits (<= 64 KiB) still succeed from the dedicated small pool.
+        let mut small_slot = None;
+        assert!(acquire_merged_permit(&mut small_slot, &small, 4096).is_ok());
+
+        // Large request permits (> 64 KiB) fail cleanly with MemoryBudgetExceeded.
+        let mut large_slot = None;
+        assert!(matches!(
+            acquire_merged_permit(&mut large_slot, &large, 4096),
+            Err(BodyReadError::MemoryBudgetExceeded)
+        ));
     }
 }

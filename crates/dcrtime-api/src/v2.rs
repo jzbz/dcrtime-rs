@@ -384,6 +384,9 @@ impl std::error::Error for FormError {}
 
 /// Parses an `application/x-www-form-urlencoded` query or body string into
 /// decoded `(key, value)` pairs.
+#[deprecated(
+    note = "use parse_urlencoded_form_keys or parse_urlencoded_form_bounded on untrusted input"
+)]
 #[must_use]
 pub fn parse_urlencoded_form(input: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -682,6 +685,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn urlencoded_form_roundtrip() {
         let encoded = encode_urlencoded_form(&[
             ("id", "dcrtime cli & test"),

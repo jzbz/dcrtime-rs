@@ -159,18 +159,18 @@ impl RuntimeOwner {
         Ok(Self(Some(build_dedicated_runtime()?)))
     }
 
-    fn block_on<F>(&self, fut: F) -> F::Output
+    fn run<F>(&self, fut: F) -> F::Output
     where
-        F: Future + Send,
-        F::Output: Send,
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
         let rt = self.0.as_ref().expect("wallet runtime active");
         if RuntimeHandle::try_current().is_ok() {
-            std::thread::scope(|s| {
-                s.spawn(|| rt.block_on(fut))
-                    .join()
-                    .expect("grpc wallet runtime thread")
-            })
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            rx.recv().expect("grpc wallet runtime task")
         } else {
             rt.block_on(fut)
         }
@@ -185,17 +185,21 @@ impl Drop for RuntimeOwner {
     }
 }
 
-/// External `walletrpc.WalletService` mTLS gRPC anchor wallet client.
-///
-/// Automatically reconnects on broken or closed HTTP/2 connections so hourly
-/// flush windows and wallet restarts do not wedge `dcrtimed`.
-pub struct GrpcAnchorWallet {
+struct GrpcWalletInner {
     host: String,
     tls_cfg: Arc<ClientConfig>,
     passphrase: Zeroizing<Vec<u8>>,
     account: u32,
     min_confirmations: i32,
     channel: AsyncMutex<Option<MtlsH2Channel>>,
+}
+
+/// External `walletrpc.WalletService` mTLS gRPC anchor wallet client.
+///
+/// Automatically reconnects on broken or closed HTTP/2 connections so hourly
+/// flush windows and wallet restarts do not wedge `dcrtimed`.
+pub struct GrpcAnchorWallet {
+    inner: Arc<GrpcWalletInner>,
     rt: RuntimeOwner,
 }
 
@@ -216,19 +220,25 @@ impl GrpcAnchorWallet {
         )?;
 
         let rt = RuntimeOwner::new()?;
-
-        let ch = rt.block_on(MtlsH2Channel::connect(&cfg.host, Arc::clone(&tls_cfg)))?;
+        let host = cfg.host;
+        let connect_host = host.clone();
+        let connect_tls = Arc::clone(&tls_cfg);
+        let ch = rt.run(async move { MtlsH2Channel::connect(&connect_host, connect_tls).await })?;
         Ok(Self {
-            host: cfg.host,
-            tls_cfg,
-            passphrase: cfg.passphrase,
-            account: cfg.account,
-            min_confirmations: cfg.min_confirmations,
-            channel: AsyncMutex::new(Some(ch)),
+            inner: Arc::new(GrpcWalletInner {
+                host,
+                tls_cfg,
+                passphrase: cfg.passphrase,
+                account: cfg.account,
+                min_confirmations: cfg.min_confirmations,
+                channel: AsyncMutex::new(Some(ch)),
+            }),
             rt,
         })
     }
+}
 
+impl GrpcWalletInner {
     async fn get_client(&self) -> Result<WalletServiceClient<MtlsH2Channel>, String> {
         let mut guard = self.channel.lock().await;
         if let Some(ch) = guard.as_ref()
@@ -477,20 +487,24 @@ impl GrpcAnchorWallet {
 
 impl AnchorWallet for GrpcAnchorWallet {
     fn construct_and_publish(&self, merkle_root: Digest) -> Result<Hash, String> {
+        let inner = Arc::clone(&self.inner);
         self.rt
-            .block_on(self.construct_and_publish_async(merkle_root))
+            .run(async move { inner.construct_and_publish_async(merkle_root).await })
     }
 
     fn lookup_tx(&self, tx: Hash) -> Result<TxLookupResult, String> {
-        self.rt.block_on(self.lookup_tx_async(tx))
+        let inner = Arc::clone(&self.inner);
+        self.rt.run(async move { inner.lookup_tx_async(tx).await })
     }
 
     fn get_balance(&self) -> Result<WalletBalance, String> {
-        self.rt.block_on(self.get_balance_async())
+        let inner = Arc::clone(&self.inner);
+        self.rt.run(async move { inner.get_balance_async().await })
     }
 
     fn close(&self) {
-        self.rt.block_on(self.invalidate_channel());
+        let inner = Arc::clone(&self.inner);
+        self.rt.run(async move { inner.invalidate_channel().await });
     }
 }
 

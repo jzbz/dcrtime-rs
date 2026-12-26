@@ -33,7 +33,7 @@ const MAX_IDLE_CONNS_PER_HOST: usize = 8;
 const MAX_POOL_HOSTS: usize = 16;
 const IDLE_CONN_TTL: Duration = Duration::from_secs(20);
 
-/// An HTTP response returned by [`SyncHttpClient`] or [`AsyncHttpClient`].
+/// An HTTP response returned by [`SyncHttpClient`] or [`AsyncHttpClient::send`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// Numeric HTTP status code (e.g. `200`, `400`, `401`, `500`).
@@ -44,6 +44,52 @@ pub struct HttpResponse {
     pub content_type: String,
     /// Decoded response body bytes (gzip-decompressed if `Content-Encoding: gzip`).
     pub body: Vec<u8>,
+}
+
+/// An asynchronous HTTP response holding zero-copy [`Bytes`] (returned by
+/// [`AsyncHttpClient::send_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncHttpResponse {
+    /// Numeric HTTP status code (e.g. `200`, `400`, `401`, `500`).
+    pub status: u16,
+    /// HTTP status reason phrase (e.g. `"200 OK"`, `"401 Unauthorized"`).
+    pub status_text: String,
+    /// Value of the `Content-Type` response header, if present.
+    pub content_type: String,
+    /// Response body bytes.
+    pub body: Bytes,
+}
+
+/// Sanitizes and truncates an untrusted HTTP error body for safe display in
+/// terminal output or error messages.
+///
+/// Replaces ASCII control characters (including ANSI ESC `0x1b` and DEL `0x7f`)
+/// with spaces, trims surrounding whitespace, and caps output at `max_chars`
+/// Unicode scalar values with an ellipsis suffix when truncated.
+#[must_use]
+pub fn sanitize_error_body(raw: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in text.trim().chars() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        count = count.saturating_add(1);
+    }
+    let trimmed = out.trim();
+    if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Extracts the `"error"` string from a JSON error response body, matching
@@ -502,9 +548,18 @@ fn read_http_response<R: Read>(reader: R) -> Result<HttpResponse, String> {
                 chunked = true;
             } else if key == "content-encoding" && val_lower.contains("gzip") {
                 is_gzip = true;
-            } else if key == "content-length"
-                && let Ok(n) = val_lower.parse::<usize>()
-            {
+            } else if key == "content-length" {
+                if val_lower.is_empty() || !val_lower.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("malformed Content-Length header: {val_raw}"));
+                }
+                let n = val_lower
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid Content-Length header: {val_raw}"))?;
+                if let Some(prev) = content_len
+                    && prev != n
+                {
+                    return Err("conflicting duplicate Content-Length headers".to_string());
+                }
                 content_len = Some(n);
             } else if key == "content-type" {
                 content_type = val_raw.to_string();
@@ -561,14 +616,23 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let size_line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES, "HTTP chunk size")?;
+        if size_line.is_empty() || !size_line.ends_with('\n') {
+            return Err("unexpected EOF in HTTP chunk size line".to_string());
+        }
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid chunk length: {hex_part}"));
+        }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("invalid chunk length: {hex_part}"))?;
         if chunk_len == 0 {
             let mut trailer_count = 0usize;
             loop {
                 let trailer = read_bounded_line(reader, MAX_HTTP_LINE_BYTES, "HTTP chunk trailer")?;
-                if trailer == "\r\n" || trailer == "\n" || trailer.is_empty() {
+                if trailer.is_empty() || !trailer.ends_with('\n') {
+                    return Err("unexpected EOF in HTTP chunk trailer".to_string());
+                }
+                if trailer == "\r\n" || trailer == "\n" {
                     break;
                 }
                 trailer_count = trailer_count.saturating_add(1);
@@ -627,6 +691,12 @@ impl AsyncHttpClient {
             timeout: DEFAULT_HTTP_TIMEOUT,
             pool: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     fn pop_pooled(
@@ -714,6 +784,36 @@ impl AsyncHttpClient {
         forwarded_for: Option<&str>,
         body: impl Into<Bytes>,
     ) -> Result<HttpResponse, String> {
+        let resp = self
+            .send_bytes(method, url, content_type, forwarded_for, body)
+            .await?;
+        Ok(HttpResponse {
+            status: resp.status,
+            status_text: resp.status_text,
+            content_type: resp.content_type,
+            body: resp.body.to_vec(),
+        })
+    }
+
+    /// Sends an HTTP/1.1 request over TLS to `url` and returns the response with
+    /// a zero-copy [`Bytes`] body.
+    ///
+    /// Automatic stale keep-alive reconnection is performed only for idempotent
+    /// HTTP methods (per RFC 9112) so non-idempotent `POST` requests are never
+    /// executed twice after an ambiguous upstream close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, URL error, TCP/TLS failure, oversized
+    /// response body, or HTTP error.
+    pub async fn send_bytes(
+        &self,
+        method: http::Method,
+        url: &str,
+        content_type: Option<&str>,
+        forwarded_for: Option<&str>,
+        body: impl Into<Bytes>,
+    ) -> Result<AsyncHttpResponse, String> {
         let parsed = parse_url(url)?;
         let addr = parsed.socket_addr();
         let pool_key = format!("{}:{}", parsed.host, parsed.port);
@@ -721,6 +821,8 @@ impl AsyncHttpClient {
         let client = self.clone();
         let content_type_owned = content_type.map(ToString::to_string);
         let forwarded_for_owned = forwarded_for.map(ToString::to_string);
+        let can_retry = method.is_idempotent();
+        let display_url = url.split('?').next().unwrap_or(url).to_string();
 
         tokio::time::timeout(self.timeout, async move {
             let build_req = |body_slice: Bytes| -> Result<http::Request<Full<Bytes>>, String> {
@@ -772,6 +874,7 @@ impl AsyncHttpClient {
                 Ok(resp) => resp,
                 Err(err)
                     if reused
+                        && can_retry
                         && (err.is_closed()
                             || err.is_incomplete_message()
                             || err.is_canceled()) =>
@@ -848,15 +951,15 @@ impl AsyncHttpClient {
                 client.put_pooled(pool_key, sender);
             }
 
-            Ok(HttpResponse {
+            Ok(AsyncHttpResponse {
                 status,
                 status_text,
                 content_type,
-                body: collected.to_vec(),
+                body: collected,
             })
         })
         .await
-        .map_err(|_| format!("HTTP request to {url} timed out"))?
+        .map_err(|_| format!("HTTP request to {display_url} timed out"))?
     }
 }
 
@@ -1099,5 +1202,206 @@ mod tests {
         let ok = read_http_response(&valid[..]).expect("complete headers must succeed");
         assert_eq!(ok.status, 200);
         assert!(ok.body.is_empty());
+    }
+
+    #[test]
+    fn read_http_response_rejects_signed_lengths_conflicting_cl_and_truncated_chunk_trailers() {
+        // Signed Content-Length rejected.
+        let plus_cl = b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok";
+        assert!(read_http_response(&plus_cl[..]).is_err());
+
+        // Conflicting duplicate Content-Length rejected.
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok";
+        assert!(read_http_response(&dup_cl[..]).is_err());
+
+        // Signed chunk size rejected.
+        let plus_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nok\r\n0\r\n\r\n";
+        assert!(read_http_response(&plus_chunk[..]).is_err());
+
+        // Premature EOF immediately after 0\r\n (missing final blank CRLF) rejected.
+        let trunc_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n";
+        assert!(read_http_response(&trunc_trailer[..]).is_err());
+
+        // Premature EOF mid-trailer without terminating blank line rejected.
+        let mid_trailer =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trail: 1\r\n";
+        assert!(read_http_response(&mid_trailer[..]).is_err());
+
+        // Valid chunked body with and without trailer headers succeeds.
+        let valid_plain =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(
+            read_http_response(&valid_plain[..])
+                .expect("valid chunked")
+                .body,
+            b"ok"
+        );
+        let valid_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trail: 1\r\n\r\n";
+        assert_eq!(
+            read_http_response(&valid_trailer[..])
+                .expect("valid trailer")
+                .body,
+            b"ok"
+        );
+    }
+
+    #[test]
+    fn sanitize_error_body_strips_control_chars_and_truncates() {
+        let raw = b"\x1b[31mboom\x00\r\nnext\tline";
+        let sanitized = sanitize_error_body(raw, 64);
+        assert_eq!(sanitized, "[31mboom   next line");
+        assert!(!sanitized.chars().any(char::is_control));
+        assert_eq!(sanitize_error_body(b"abcdefghij", 5), "abcde...");
+    }
+
+    #[tokio::test]
+    async fn async_http_client_retries_only_idempotent_methods_and_redacts_timeout_query() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        use crate::cert::gen_cert_pair_pem;
+        use crate::tls::{build_https_server_tls_config, build_pinned_client_tls_config};
+
+        let (cert_pem, key_pem) =
+            gen_cert_pair_pem("async-retry-test", &["127.0.0.1".to_string()]).expect("cert");
+        let srv_tls = build_https_server_tls_config(&cert_pem, &key_pem).expect("server tls");
+        let acceptor = TlsAcceptor::from(srv_tls);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_c = Arc::clone(&post_hits);
+        let retry_get_hits = Arc::new(AtomicUsize::new(0));
+        let retry_get_hits_c = Arc::clone(&retry_get_hits);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                let post_c = Arc::clone(&post_hits_c);
+                let get_c = Arc::clone(&retry_get_hits_c);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = tls.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /warm ") {
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await;
+                        } else if first_line.starts_with("POST /submit ") {
+                            post_c.fetch_add(1, Ordering::SeqCst);
+                            // Send clean TLS close_notify (incomplete HTTP message) after receiving POST.
+                            let _ = tls.shutdown().await;
+                            break;
+                        } else if first_line.starts_with("GET /retry-ok ") {
+                            let hit = get_c.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                // Cleanly close reused keep-alive socket on first attempt.
+                                let _ = tls.shutdown().await;
+                                break;
+                            }
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfixed")
+                                .await;
+                        } else if first_line.starts_with("GET /slow") {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cli_tls = build_pinned_client_tls_config(&cert_pem, None, Vec::new()).expect("cli tls");
+        let client =
+            AsyncHttpClient::with_tls_config(cli_tls).with_timeout(Duration::from_millis(200));
+
+        // Warm the keep-alive pool, then send a non-idempotent POST that encounters an abrupt close.
+        let warm = client
+            .send_bytes(
+                http::Method::GET,
+                &format!("https://{addr}/warm"),
+                None,
+                None,
+                Bytes::new(),
+            )
+            .await
+            .expect("warm");
+        assert_eq!(warm.status, 200);
+
+        let post_res = client
+            .send_bytes(
+                http::Method::POST,
+                &format!("https://{addr}/submit"),
+                Some("application/json"),
+                None,
+                Bytes::from_static(b"{}"),
+            )
+            .await;
+        assert!(post_res.is_err(), "abruptly closed POST must error");
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "non-idempotent POST must not be retried on incomplete keep-alive close"
+        );
+
+        // Re-warm and confirm idempotent GET still retries once on stale keep-alive close.
+        client
+            .send_bytes(
+                http::Method::GET,
+                &format!("https://{addr}/warm"),
+                None,
+                None,
+                Bytes::new(),
+            )
+            .await
+            .expect("re-warm");
+        let get_res = client
+            .send_bytes(
+                http::Method::GET,
+                &format!("https://{addr}/retry-ok"),
+                None,
+                None,
+                Bytes::new(),
+            )
+            .await
+            .expect("idempotent GET should retry and succeed");
+        assert_eq!(get_res.body.as_ref(), b"fixed");
+        assert_eq!(retry_get_hits.load(Ordering::SeqCst), 2);
+
+        // Timeout error must strip query string so secrets like ?apitoken=... never leak.
+        let timeout_err = client
+            .send_bytes(
+                http::Method::GET,
+                &format!("https://{addr}/slow?apitoken=super-secret-token"),
+                None,
+                None,
+                Bytes::new(),
+            )
+            .await
+            .expect_err("slow request must time out");
+        assert!(timeout_err.contains("/slow"), "{timeout_err}");
+        assert!(
+            !timeout_err.contains("super-secret-token"),
+            "timeout error leaked query secret: {timeout_err}"
+        );
+
+        srv_task.abort();
     }
 }

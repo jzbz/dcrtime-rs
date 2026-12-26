@@ -80,7 +80,8 @@ impl ServerCertVerifier for CertgenServerCertVerifier {
                 let is_ca_end_entity = matches!(
                     &err,
                     rustls::Error::InvalidCertificate(CertificateError::Other(other))
-                        if format!("{other:?}").contains("CaUsedAsEndEntity")
+                        if other.0.downcast_ref::<webpki::Error>()
+                            == Some(&webpki::Error::CaUsedAsEndEntity)
                 );
                 let is_pinned = self
                     .trusted_raw
@@ -354,4 +355,69 @@ pub fn build_https_server_tls_config(
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::cert::gen_cert_pair_pem;
+
+    #[test]
+    fn certgen_verifier_accepts_pinned_cert_and_rejects_expired_wrong_name_and_unpinned() {
+        let (cert_pem, _key_pem) =
+            gen_cert_pair_pem("certgen-test", &["127.0.0.1".to_string()]).expect("cert");
+        let (other_cert_pem, _) =
+            gen_cert_pair_pem("certgen-other", &["127.0.0.1".to_string()]).expect("other cert");
+
+        let ca_certs = go_certificate_blocks(&cert_pem).expect("parse cert");
+        let ee_cert = ca_certs[0].clone();
+        let other_cert = go_certificate_blocks(&other_cert_pem).expect("parse other")[0].clone();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ee_cert.clone()).expect("add root");
+        let provider = dcr_crypto_provider();
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .expect("build webpki verifier");
+        let verifier = CertgenServerCertVerifier {
+            inner,
+            trusted_raw: vec![ee_cert.as_ref().to_vec()],
+        };
+
+        let good_name = server_name_for_host("127.0.0.1").expect("server name");
+        let bad_name = server_name_for_host("example.invalid").expect("bad server name");
+        let now = UnixTime::now();
+
+        // Pinned certgen CA-flagged leaf verifies cleanly at current time for matching SAN.
+        verifier
+            .verify_server_cert(&ee_cert, &[], &good_name, &[], now)
+            .expect("pinned certgen cert must verify");
+
+        // Wrong SAN is rejected.
+        assert!(
+            verifier
+                .verify_server_cert(&ee_cert, &[], &bad_name, &[], now)
+                .is_err(),
+            "mismatched SAN must be rejected"
+        );
+
+        // Expired certificate (year ~2200) is rejected before CaUsedAsEndEntity fallback.
+        let far_future = UnixTime::since_unix_epoch(Duration::from_secs(7_258_118_400));
+        assert!(
+            verifier
+                .verify_server_cert(&ee_cert, &[], &good_name, &[], far_future)
+                .is_err(),
+            "expired pinned cert must be rejected"
+        );
+
+        // Unpinned self-signed cert is rejected.
+        assert!(
+            verifier
+                .verify_server_cert(&other_cert, &[], &good_name, &[], now)
+                .is_err(),
+            "unpinned cert must be rejected"
+        );
+    }
 }

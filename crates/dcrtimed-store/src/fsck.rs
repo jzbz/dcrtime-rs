@@ -6,10 +6,9 @@
 //! Three-phase database integrity checker (`fsck`) with NDJSON action journal,
 //! optional repair (`--fix`), and `unflush` / `ChainTimestamp` reset helpers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dcroxide_chainhash::Hash;
@@ -21,8 +20,10 @@ use redb::{ReadableDatabase as _, ReadableTable as _};
 use serde::{Deserialize, Serialize};
 
 use crate::dump::write_flush_record_human;
-use crate::redb_store::{BUCKET_DIGESTS, BUCKETS, FLUSH_RECORDS, GLOBAL_DIGESTS, RedbBackend};
-use crate::{FlushRecord, FsckOptions, StoreError};
+use crate::redb_store::{
+    BUCKET_DIGESTS, BUCKETS, FLUSH_RECORDS, GLOBAL_DIGESTS, RedbBackend, UNFLUSHED_DIGESTS,
+};
+use crate::{FlushRecord, FsckOptions, StoreError, decode_flush_record, encode_flush_record};
 
 /// Journal schema version (matches upstream `FilesystemActionVersion`).
 pub const FILESYSTEM_ACTION_VERSION: u64 = 1;
@@ -112,31 +113,28 @@ fn now_unix_secs() -> i64 {
 }
 
 fn write_journal<T: Serialize>(
-    file: Option<&Path>,
+    journal: &mut Option<BufWriter<File>>,
     action: &str,
     payload: &T,
 ) -> Result<(), StoreError> {
-    let Some(path) = file else {
+    let Some(f) = journal.as_mut() else {
         return Ok(());
     };
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|err| StoreError::Internal(format!("   *** ERROR journal open: {err}")))?;
     let rt = FilesystemAction {
         version: FILESYSTEM_ACTION_VERSION,
         timestamp: now_unix_secs(),
         action: action.to_string(),
     };
-    serde_json::to_writer(&mut f, &rt)
+    serde_json::to_writer(&mut *f, &rt)
         .map_err(|err| StoreError::Internal(format!("   *** ERROR journal encode: {err}")))?;
     writeln!(f)
         .map_err(|err| StoreError::Internal(format!("   *** ERROR journal write: {err}")))?;
-    serde_json::to_writer(&mut f, payload)
+    serde_json::to_writer(&mut *f, payload)
         .map_err(|err| StoreError::Internal(format!("   *** ERROR journal encode: {err}")))?;
     writeln!(f, "\n")
         .map_err(|err| StoreError::Internal(format!("   *** ERROR journal write: {err}")))?;
+    f.flush()
+        .map_err(|err| StoreError::Internal(format!("   *** ERROR journal flush: {err}")))?;
     Ok(())
 }
 
@@ -147,25 +145,29 @@ impl RedbBackend {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on unrecoverable corruption or failed on-chain
-    /// anchor verification.
+    /// Returns [`StoreError`] on unrecoverable corruption, unfixed anomalies
+    /// found during dry-run verification, or failed on-chain anchor
+    /// verification.
     pub fn run_fsck(&self, options: &FsckOptions) -> Result<(), StoreError> {
         let _wguard = self.write_lock();
         let start = now_unix_secs();
         println!("=== FSCK started {}", format_unix_date_utc(start));
         println!("--- Phase 1: checking timestamp directories");
 
-        if let Some(ref path) = options.file {
-            // Ensure journal file exists
-            let _ = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|err| StoreError::Internal(format!("create journal: {err}")))?;
-        }
+        let mut journal = match options.file {
+            Some(ref path) => {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|err| StoreError::Internal(format!("create journal: {err}")))?;
+                Some(BufWriter::new(f))
+            }
+            None => None,
+        };
 
         write_journal(
-            options.file.as_deref(),
+            &mut journal,
             FILESYSTEM_ACTION_HEADER,
             &FilesystemHeader {
                 version: FILESYSTEM_ACTION_VERSION,
@@ -184,14 +186,28 @@ impl RedbBackend {
         };
 
         let mut empties: BTreeSet<i64> = BTreeSet::new();
+        let mut unfixed_errors: usize = 0;
         let res = (|| -> Result<(), StoreError> {
-            self.fsck_phase1_buckets(options, http_client.as_ref(), &mut empties)?;
+            self.fsck_phase1_buckets(
+                options,
+                http_client.as_ref(),
+                &mut journal,
+                &mut empties,
+                &mut unfixed_errors,
+            )?;
 
             println!("--- Phase 2: checking global timestamp database");
-            self.fsck_phase2_global(options, &mut empties)?;
+            self.fsck_phase2_global(options, &mut journal, &mut empties, &mut unfixed_errors)?;
 
             println!("--- Phase 3: checking duplicate digests");
-            self.fsck_phase3_dups(options)
+            self.fsck_phase3_dups(options, &mut journal, &mut unfixed_errors)?;
+
+            if unfixed_errors > 0 {
+                return Err(StoreError::Internal(format!(
+                    "   *** ERROR fsck found {unfixed_errors} unfixed error(s) (re-run with --fix to repair)"
+                )));
+            }
+            Ok(())
         })();
         let _ = self.sync_indexes_and_caches();
         println!(
@@ -205,7 +221,9 @@ impl RedbBackend {
         &self,
         options: &FsckOptions,
         http_client: Option<&SyncHttpClient>,
+        journal: &mut Option<BufWriter<File>>,
         empties: &mut BTreeSet<i64>,
+        unfixed_errors: &mut usize,
     ) -> Result<(), StoreError> {
         let bucket_list = self.list_buckets_asc()?;
 
@@ -235,7 +253,7 @@ impl RedbBackend {
                     let _ = write_flush_record_human(&mut out, &fr);
                 }
 
-                // 3. Make sure all digests exist in flush record
+                // 3. Make sure all digests exist in flush record without duplicates
                 if digests.len() != fr.hashes.len() {
                     return Err(StoreError::Internal(format!(
                         "   *** ERROR mismatched len: {} {}",
@@ -243,7 +261,15 @@ impl RedbBackend {
                         fr.hashes.len()
                     )));
                 }
+                let mut seen_flush_hashes: HashSet<Digest> =
+                    HashSet::with_capacity(fr.hashes.len());
                 for h in &fr.hashes {
+                    if !seen_flush_hashes.insert(*h) {
+                        return Err(StoreError::Internal(format!(
+                            "   *** ERROR duplicate hash in flush record: {}",
+                            encode_hex_lower(h)
+                        )));
+                    }
                     if !digests.contains_key(h) {
                         return Err(StoreError::Internal(format!(
                             "   *** ERROR unknown hash: {}",
@@ -328,7 +354,7 @@ impl RedbBackend {
                             if dbts != ts {
                                 println!("   *** ERROR timestamp mismatch: {hex_h} {dbts} {ts}");
                                 write_journal(
-                                    options.file.as_deref(),
+                                    journal,
                                     FILESYSTEM_ACTION_DELETE_DIGEST,
                                     &FilesystemDeleteDigest {
                                         version: FILESYSTEM_ACTION_VERSION,
@@ -342,13 +368,15 @@ impl RedbBackend {
                                         "   *** FIXING timestamp mismatch: delete {hex_h} {ts}"
                                     );
                                     to_delete.push(h);
+                                } else {
+                                    *unfixed_errors = unfixed_errors.saturating_add(1);
                                 }
                             } else {
                                 println!(
                                     "   *** ERROR global digest points to unflushed bucket: {hex_h} {ts}"
                                 );
                                 write_journal(
-                                    options.file.as_deref(),
+                                    journal,
                                     FILESYSTEM_ACTION_DELETE_GLOBAL_DIGEST,
                                     &FilesystemDeleteDigest {
                                         version: FILESYSTEM_ACTION_VERSION,
@@ -362,6 +390,8 @@ impl RedbBackend {
                                         "   *** FIXING global digest for unflushed bucket: delete global {hex_h} {ts}"
                                     );
                                     to_delete_global.push(h);
+                                } else {
+                                    *unfixed_errors = unfixed_errors.saturating_add(1);
                                 }
                             }
                         }
@@ -416,7 +446,9 @@ impl RedbBackend {
     fn fsck_phase2_global(
         &self,
         options: &FsckOptions,
+        journal: &mut Option<BufWriter<File>>,
         empties: &mut BTreeSet<i64>,
+        unfixed_errors: &mut usize,
     ) -> Result<(), StoreError> {
         {
             let rtx = self
@@ -478,7 +510,7 @@ impl RedbBackend {
         for ts in empty_list {
             let dir = format_bucket_dir(ts);
             write_journal(
-                options.file.as_deref(),
+                journal,
                 FILESYSTEM_ACTION_DELETE_TIMESTAMP,
                 &FilesystemDeleteTimestamp {
                     version: FILESYSTEM_ACTION_VERSION,
@@ -487,6 +519,7 @@ impl RedbBackend {
                 },
             )?;
             if !options.fix {
+                *unfixed_errors = unfixed_errors.saturating_add(1);
                 continue;
             }
             println!("   *** FIXING removing empty timestamp: {dir} ({ts})");
@@ -517,7 +550,12 @@ impl RedbBackend {
         Ok(())
     }
 
-    fn fsck_phase3_dups(&self, options: &FsckOptions) -> Result<(), StoreError> {
+    fn fsck_phase3_dups(
+        &self,
+        options: &FsckOptions,
+        journal: &mut Option<BufWriter<File>>,
+        unfixed_errors: &mut usize,
+    ) -> Result<(), StoreError> {
         let bucket_list = self.list_buckets_asc()?;
         let mut seen: HashMap<Digest, i64> = HashMap::new();
 
@@ -534,7 +572,7 @@ impl RedbBackend {
                 let _ = write_flush_record_human(&mut out, fr);
             }
 
-            let mut to_delete: Vec<Digest> = Vec::new();
+            let mut dup_candidates: Vec<(Digest, String)> = Vec::new();
             for (&hash, &val_ts) in &digests {
                 let hex_h = encode_hex_lower(&hash);
                 if options.print_hashes {
@@ -543,7 +581,7 @@ impl RedbBackend {
                 if let Some(&orig_ts) = seen.get(&hash) {
                     println!("    *** ERROR duplicate key: {ts} {orig_ts} {hex_h}");
                     write_journal(
-                        options.file.as_deref(),
+                        journal,
                         FILESYSTEM_ACTION_DELETE_DUPLICATE,
                         &FilesystemDeleteDuplicate {
                             version: FILESYSTEM_ACTION_VERSION,
@@ -555,22 +593,29 @@ impl RedbBackend {
                         },
                     )?;
                     if !options.fix {
+                        *unfixed_errors = unfixed_errors.saturating_add(1);
                         continue;
                     }
-                    // Verify duplicate is not recorded in global DB at this bucket
-                    let in_global = {
-                        let rtx = self
-                            .db()
-                            .begin_read()
-                            .map_err(|err| StoreError::Internal(format!("begin read: {err}")))?;
-                        let global_tbl = rtx
-                            .open_table(GLOBAL_DIGESTS)
-                            .map_err(|err| StoreError::Internal(format!("open global: {err}")))?;
-                        global_tbl
-                            .get(&hash)
-                            .map_err(|err| StoreError::Internal(format!("global get: {err}")))?
-                            .is_some()
-                    };
+                    dup_candidates.push((hash, hex_h));
+                } else {
+                    seen.insert(hash, val_ts);
+                }
+            }
+
+            let mut to_delete: Vec<Digest> = Vec::with_capacity(dup_candidates.len());
+            if !dup_candidates.is_empty() {
+                let rtx = self
+                    .db()
+                    .begin_read()
+                    .map_err(|err| StoreError::Internal(format!("begin read: {err}")))?;
+                let global_tbl = rtx
+                    .open_table(GLOBAL_DIGESTS)
+                    .map_err(|err| StoreError::Internal(format!("open global: {err}")))?;
+                for (hash, hex_h) in dup_candidates {
+                    let in_global = global_tbl
+                        .get(&hash)
+                        .map_err(|err| StoreError::Internal(format!("global get: {err}")))?
+                        .is_some();
                     if in_global {
                         return Err(StoreError::Internal(format!(
                             "   *** ERROR duplicate key: exists in global {hex_h}"
@@ -578,8 +623,6 @@ impl RedbBackend {
                     }
                     to_delete.push(hash);
                     println!("    *** FIXING duplicate key: delete {ts} {hex_h}");
-                } else {
-                    seen.insert(hash, val_ts);
                 }
             }
 
@@ -627,7 +670,7 @@ impl RedbBackend {
                     .map_err(|err| StoreError::Internal(format!("commit dup fix: {err}")))?;
                 if pruned_empty {
                     write_journal(
-                        options.file.as_deref(),
+                        journal,
                         FILESYSTEM_ACTION_DELETE_TIMESTAMP,
                         &FilesystemDeleteTimestamp {
                             version: FILESYSTEM_ACTION_VERSION,
@@ -714,10 +757,7 @@ impl RedbBackend {
             .get(ts)
             .map_err(|err| StoreError::Internal(format!("read flush record: {err}")))?
         {
-            Some(raw) => Some(
-                serde_json::from_slice::<FlushRecord>(raw.value())
-                    .map_err(|err| StoreError::Internal(format!("decode flush record: {err}")))?,
-            ),
+            Some(raw) => Some(decode_flush_record(raw.value())?),
             None => None,
         };
 
@@ -747,6 +787,9 @@ impl RedbBackend {
             let mut global_tbl = wtx
                 .open_table(GLOBAL_DIGESTS)
                 .map_err(|err| StoreError::Internal(format!("open global_digests: {err}")))?;
+            let mut unflushed_tbl = wtx
+                .open_table(UNFLUSHED_DIGESTS)
+                .map_err(|err| StoreError::Internal(format!("open unflushed_digests: {err}")))?;
 
             let raw = flush_tbl
                 .get(ts)
@@ -755,14 +798,12 @@ impl RedbBackend {
                 .value()
                 .to_vec();
 
-            let mut fr: FlushRecord = serde_json::from_slice(&raw)
-                .map_err(|err| StoreError::Internal(format!("decode flush record: {err}")))?;
+            let mut fr = decode_flush_record(&raw)?;
             let tx_hash = fr.tx;
 
             let action = if reset_only {
                 fr.chain_timestamp = 0;
-                let encoded = serde_json::to_vec(&fr)
-                    .map_err(|err| StoreError::Internal(format!("encode flush record: {err}")))?;
+                let encoded = encode_flush_record(&fr)?;
                 flush_tbl
                     .insert(ts, encoded.as_slice())
                     .map_err(|err| StoreError::Internal(format!("update flush record: {err}")))?;
@@ -781,6 +822,9 @@ impl RedbBackend {
                             .remove(h)
                             .map_err(|err| StoreError::Internal(format!("remove global: {err}")))?;
                     }
+                    unflushed_tbl.insert(h, ts).map_err(|err| {
+                        StoreError::Internal(format!("insert unflushed_digest: {err}"))
+                    })?;
                 }
                 "unflushed"
             };
@@ -901,5 +945,114 @@ mod tests {
                 ..FsckOptions::default()
             })
             .expect("Backend::fsck");
+    }
+
+    #[test]
+    fn fsck_dry_run_errors_on_duplicates_and_stale_unflushed_and_rejects_dup_flush_hashes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = RedbBackend::open(tmp.path(), RedbBackendConfig::default()).expect("open");
+
+        // 1. Duplicate unflushed digest across two buckets must fail dry-run fsck!
+        let b1 = 1_700_000_000i64;
+        let b2 = 1_700_003_600i64;
+        let dup = [0x44u8; 32];
+        {
+            let wtx = store.db().begin_write().unwrap();
+            {
+                let mut buckets = wtx.open_table(BUCKETS).unwrap();
+                let mut bd = wtx.open_table(BUCKET_DIGESTS).unwrap();
+                buckets.insert(b1, ()).unwrap();
+                buckets.insert(b2, ()).unwrap();
+                bd.insert((b1, &dup), b1).unwrap();
+                bd.insert((b2, &dup), b2).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let journal = tmp.path().join("dryrun.json");
+        let dry_err = store
+            .run_fsck(&FsckOptions {
+                fix: false,
+                offline: true,
+                file: Some(journal.clone()),
+                ..FsckOptions::default()
+            })
+            .expect_err("dry-run fsck must fail on duplicate digests");
+        assert!(dry_err.to_string().contains("unfixed error"), "{dry_err}");
+        let j_text = std::fs::read_to_string(&journal).expect("read journal");
+        assert!(j_text.contains("deleteduplicate"), "{j_text}");
+
+        // Fix removes the duplicate; subsequent dry-run passes.
+        store
+            .run_fsck(&FsckOptions {
+                fix: true,
+                offline: true,
+                ..FsckOptions::default()
+            })
+            .expect("fix duplicate");
+        store
+            .run_fsck(&FsckOptions {
+                fix: false,
+                offline: true,
+                ..FsckOptions::default()
+            })
+            .expect("clean after fix");
+
+        // 2. Corrupt FlushRecord containing duplicate hashes [a, a] while bucket holds {a, b}.
+        let b3 = 1_700_007_200i64;
+        let a = [0x11u8; 32];
+        let b = [0x22u8; 32];
+        let dup_fr = FlushRecord {
+            root: merkle_root(&[a, a]).unwrap(),
+            hashes: vec![a, a],
+            tx: Hash::default(),
+            chain_timestamp: 0,
+            flush_timestamp: b3,
+            confirmations: None,
+            server_timestamp: b3,
+        };
+        let encoded = encode_flush_record(&dup_fr).unwrap();
+        {
+            let wtx = store.db().begin_write().unwrap();
+            {
+                let mut buckets = wtx.open_table(BUCKETS).unwrap();
+                let mut bd = wtx.open_table(BUCKET_DIGESTS).unwrap();
+                let mut fl = wtx.open_table(FLUSH_RECORDS).unwrap();
+                let mut gl = wtx.open_table(GLOBAL_DIGESTS).unwrap();
+                buckets.insert(b3, ()).unwrap();
+                bd.insert((b3, &a), b3).unwrap();
+                bd.insert((b3, &b), b3).unwrap();
+                fl.insert(b3, encoded.as_slice()).unwrap();
+                gl.insert(&a, b3).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        let dup_fr_err = store
+            .run_fsck(&FsckOptions {
+                fix: false,
+                offline: true,
+                ..FsckOptions::default()
+            })
+            .expect_err("duplicate hashes inside FlushRecord.hashes must fail Phase 1");
+        assert!(
+            dup_fr_err
+                .to_string()
+                .contains("duplicate hash in flush record"),
+            "{dup_fr_err}"
+        );
+
+        // 3. restore_from_reader rejects non-positive digestglobal timestamp.
+        let tmp_restore = tempfile::tempdir().expect("tmp_restore");
+        let restored = RedbBackend::create_new(tmp_restore.path()).expect("create_new");
+        let bad_global_dump = format!(
+            "{{\"version\":1,\"type\":\"digestglobal\"}}\n{{\"timestamp\":0,\"digest\":\"{}\"}}\n",
+            encode_hex_lower(&a)
+        );
+        let restore_err = restored
+            .restore_from_reader(bad_global_dump.as_bytes(), false)
+            .expect_err("non-positive digestglobal timestamp must be rejected");
+        assert!(
+            restore_err.to_string().contains("invalid global timestamp"),
+            "{restore_err}"
+        );
     }
 }
